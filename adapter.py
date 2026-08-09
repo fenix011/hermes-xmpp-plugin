@@ -1281,6 +1281,10 @@ class XmppAdapter(BasePlatformAdapter):
                 handler=self._adhoc_hermes_handler,
             )
             logger.info("xmpp: registered ad-hoc command 'hermes' at %s", self.client.boundjid)
+            # Actualizar caps para que el servidor publique el nuevo feature
+            if "xep_0115" in self._registered_plugins:
+                self.client["xep_0115"].update_caps()
+                logger.info("xmpp: caps updated after registering ad-hoc commands")
         except Exception:
             logger.debug("xmpp: failed to register ad-hoc commands", exc_info=True)
 
