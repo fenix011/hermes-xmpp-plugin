@@ -1293,7 +1293,8 @@ class XmppAdapter(BasePlatformAdapter):
             logger.debug("xmpp: failed to register ad-hoc commands", exc_info=True)
 
     async def _adhoc_simple_result(self, iq: Any, session: Dict[str, Any], note: str) -> Dict[str, Any]:
-        logger.info("adhoc: %s from=%s", note, iq["from"] if iq else "?")
+        action = iq["command"]["action"] if iq else session.get("action", "execute")
+        logger.info("adhoc: %s from=%s action=%s", note, iq["from"] if iq else "?", action)
         session["notes"] = [("info", note)]
         session["payload"] = None
         session["has_next"] = False
