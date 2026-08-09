@@ -1301,18 +1301,30 @@ class XmppAdapter(BasePlatformAdapter):
             session["notes"] = [("error", "Data forms not available")]
             return session
         try:
-            # Si ya hay datos del formulario, procesar la accion seleccionada
-            if action == "execute" and iq and iq["command"]["form"] and iq["command"]["form"].get_values():
-                values = iq["command"]["form"].get_values()
-                logger.info("adhoc: form values received: %s", values)
+            # Extraer valores del formulario: puede venir en iq, session, o ambos
+            values = {}
+            try:
+                form = iq["command"]["form"]
+                if form and hasattr(form, "get_values"):
+                    values = form.get_values()
+            except Exception:
+                pass
+            if not values:
+                try:
+                    values = session.get("values", {})
+                except Exception:
+                    pass
+            logger.info("adhoc: values=%s action=%s", values, action)
+
+            if values:
                 cmd = values.get("command", "")
                 session["payload"] = None
                 session["has_next"] = False
                 session["next"] = None
                 session["status"] = "completed"
                 if cmd == "ping":
-                    session["notes"] = [("info", "Pong!")] 
-                    logger.info("adhoc: ping executed successfully")
+                    session["notes"] = [("info", "Pong!")]
+                    logger.info("adhoc: ping executed")
                 elif cmd == "status":
                     session["notes"] = [("info", f"Hermes gateway running. JID: {self.jid}")]
                     logger.info("adhoc: status executed")
@@ -1321,10 +1333,9 @@ class XmppAdapter(BasePlatformAdapter):
                     logger.info("adhoc: help executed")
                 else:
                     session["notes"] = [("warning", f"Unknown command: {cmd}")]
-                    logger.warning("adhoc: unknown command '%s' from %s", cmd, iq["from"] if iq else "?")
                 return session
 
-            # Sin datos de formulario: mostrar el menu
+            # Sin datos: mostrar el menu
             logger.info("adhoc: showing command menu to %s", iq["from"] if iq else "?")
             form = client["xep_0004"].make_form(
                 ftype="form", title="Hermes Commands", instructions="Choose a command to execute."
