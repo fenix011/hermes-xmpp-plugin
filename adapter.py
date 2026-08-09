@@ -1309,6 +1309,18 @@ class XmppAdapter(BasePlatformAdapter):
                 if form and hasattr(form, "get_values"):
                     values = form.get_values()
                     logger.info("adhoc: form.get_values()=%s", values)
+                if form and not values:
+                    # Dump the form's raw type and available methods
+                    if hasattr(form, 'get_fields'):
+                        fields = form.get_fields()
+                        logger.info("adhoc: form.get_fields()=%s", fields)
+                    if hasattr(form, '__dict__'):
+                        logger.info("adhoc: form.__dict__=%s", {k:v for k,v in form.__dict__.items() if not k.startswith('_')})
+                    # Try accessing values directly
+                    try:
+                        logger.info("adhoc: form.values=%s", form.values)
+                    except Exception:
+                        pass
                 elif form and isinstance(form, dict):
                     values = form
                     logger.info("adhoc: form is dict=%s", values)
