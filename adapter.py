@@ -1305,10 +1305,23 @@ class XmppAdapter(BasePlatformAdapter):
             values = {}
             try:
                 form = iq["command"]["form"]
+                logger.info("adhoc: iq command form=%s type=%s", form, type(form).__name__)
                 if form and hasattr(form, "get_values"):
                     values = form.get_values()
-            except Exception:
-                pass
+                    logger.info("adhoc: form.get_values()=%s", values)
+                elif form and isinstance(form, dict):
+                    values = form
+                    logger.info("adhoc: form is dict=%s", values)
+            except Exception as e:
+                logger.info("adhoc: form extraction failed: %s", e)
+                # Dump the whole iq command structure for debugging
+                try:
+                    cmd = iq["command"]
+                    logger.info("adhoc: iq command keys=%s type=%s", 
+                                list(cmd.keys()) if hasattr(cmd, 'keys') else 'N/A',
+                                type(cmd).__name__)
+                except Exception:
+                    pass
             if not values:
                 try:
                     values = session.get("values", {})
