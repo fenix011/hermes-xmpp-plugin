@@ -1270,25 +1270,58 @@ class XmppAdapter(BasePlatformAdapter):
 
     async def _setup_adhoc_commands(self) -> None:
         if self.client is None or "xep_0050" not in self._registered_plugins:
+            logger.warning("xmpp: ad-hoc commands skipped (no xep_0050 plugin)")
             return
         try:
             xep_0050 = self.client["xep_0050"]
-            # Register a simple "hermes" command node that lists available actions
             xep_0050.add_command(
                 jid=self.client.boundjid,
                 node="hermes",
                 name="Hermes Agent Commands",
                 handler=self._adhoc_hermes_handler,
             )
+            logger.info("xmpp: registered ad-hoc command 'hermes' at %s", self.client.boundjid)
         except Exception:
             logger.debug("xmpp: failed to register ad-hoc commands", exc_info=True)
 
     async def _adhoc_hermes_handler(self, iq: Any, session: Dict[str, Any]) -> Dict[str, Any]:
         client = self.client
+        action = iq["command"]["action"] if iq else session.get("action", "execute")
+        logger.info("adhoc: iq from=%s to=%s node=%s action=%s session=%s",
+                     iq["from"] if iq else "?",
+                     iq["to"] if iq else "?",
+                     iq["command"]["node"] if iq else session.get("node", "?"),
+                     action,
+                     {k:v for k,v in session.items() if k in ("status","step","has_next","next","notes","action")})
         if client is None or "xep_0004" not in self._registered_plugins:
             session["notes"] = [("error", "Data forms not available")]
             return session
         try:
+            # Si ya hay datos del formulario, procesar la accion seleccionada
+            if action == "execute" and iq and iq["command"]["form"] and iq["command"]["form"].get_values():
+                values = iq["command"]["form"].get_values()
+                logger.info("adhoc: form values received: %s", values)
+                cmd = values.get("command", "")
+                session["payload"] = None
+                session["has_next"] = False
+                session["next"] = None
+                session["status"] = "completed"
+                if cmd == "ping":
+                    session["notes"] = [("info", "Pong!")] 
+                    logger.info("adhoc: ping executed successfully")
+                elif cmd == "status":
+                    session["notes"] = [("info", f"Hermes gateway running. JID: {self.jid}")]
+                    logger.info("adhoc: status executed")
+                elif cmd == "help":
+                    session["notes"] = [("info", "Available commands: Status, Help, Ping")]
+                    logger.info("adhoc: help executed")
+                else:
+                    session["notes"] = [("warning", f"Unknown command: {cmd}")]
+                    logger.warning("adhoc: unknown command '%s' from %s", cmd, iq["from"] if iq else "?")
+                return session
+
+            # Sin datos de formulario: mostrar el menu
+            logger.info("adhoc: showing command menu to %s", iq["from"] if iq else "?")
             form = client["xep_0004"].make_form(
                 ftype="form", title="Hermes Commands", instructions="Choose a command to execute."
             )
@@ -1306,8 +1339,9 @@ class XmppAdapter(BasePlatformAdapter):
             session["has_next"] = False
             session["next"] = None
             return session
-        except Exception:
-            session["notes"] = [("error", "Failed to build command list")]
+        except Exception as exc:
+            logger.exception("adhoc: handler error: %s", exc)
+            session["notes"] = [("error", f"Handler error: {exc}")]
             return session
 
     # -----------------------------------------------------------------
