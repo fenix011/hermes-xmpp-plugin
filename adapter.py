@@ -352,7 +352,7 @@ class XmppAdapter(BasePlatformAdapter):
         del is_reconnect
         client = ClientXMPP(self.jid, self._password)
         # Plugins - core
-        for plugin in ("xep_0030", "xep_0045", "xep_0066", "xep_0085", "xep_0199", "xep_0203", "xep_0363"):
+        for plugin in ("xep_0030", "xep_0045", "xep_0066", "xep_0085", "xep_0115", "xep_0199", "xep_0203", "xep_0363"):
             try:
                 client.register_plugin(plugin)
                 self._registered_plugins.add(plugin)
