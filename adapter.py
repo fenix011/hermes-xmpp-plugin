@@ -1274,115 +1274,32 @@ class XmppAdapter(BasePlatformAdapter):
             return
         try:
             xep_0050 = self.client["xep_0050"]
-            xep_0050.add_command(
-                jid=self.client.boundjid,
-                node="hermes",
-                name="Hermes Agent Commands",
-                handler=self._adhoc_hermes_handler,
-            )
-            logger.info("xmpp: registered ad-hoc command 'hermes' at %s", self.client.boundjid)
-            # Actualizar caps para que el servidor publique el nuevo feature
+            for node, name, note in [
+                ("ping",   "Ping",   "Pong! Hermes gateway is alive."),
+                ("status", "Status", f"Hermes gateway running. JID: {self.jid}"),
+                ("help",   "Help",   "Available: Ping, Status, Help"),
+            ]:
+                xep_0050.add_command(
+                    jid=self.client.boundjid,
+                    node=node,
+                    name=name,
+                    handler=lambda iq, session, _note=note: self._adhoc_simple_result(iq, session, _note),
+                )
+                logger.info("xmpp: registered ad-hoc command '%s' at %s", node, self.client.boundjid)
             if "xep_0115" in self._registered_plugins:
                 self.client["xep_0115"].update_caps()
                 logger.info("xmpp: caps updated after registering ad-hoc commands")
         except Exception:
             logger.debug("xmpp: failed to register ad-hoc commands", exc_info=True)
 
-    async def _adhoc_hermes_handler(self, iq: Any, session: Dict[str, Any]) -> Dict[str, Any]:
-        client = self.client
-        action = iq["command"]["action"] if iq else session.get("action", "execute")
-        logger.info("adhoc: iq from=%s to=%s node=%s action=%s session=%s",
-                     iq["from"] if iq else "?",
-                     iq["to"] if iq else "?",
-                     iq["command"]["node"] if iq else session.get("node", "?"),
-                     action,
-                     {k:v for k,v in session.items() if k in ("status","step","has_next","next","notes","action")})
-        if client is None or "xep_0004" not in self._registered_plugins:
-            session["notes"] = [("error", "Data forms not available")]
-            return session
-        try:
-            # Extraer valores del formulario: puede venir en iq, session, o ambos
-            values = {}
-            try:
-                form = iq["command"]["form"]
-                logger.info("adhoc: iq command form=%s type=%s", form, type(form).__name__)
-                if form and hasattr(form, "get_values"):
-                    values = form.get_values()
-                    logger.info("adhoc: form.get_values()=%s", values)
-                if form and not values:
-                    # Dump the form's raw type and available methods
-                    if hasattr(form, 'get_fields'):
-                        fields = form.get_fields()
-                        logger.info("adhoc: form.get_fields()=%s", fields)
-                    if hasattr(form, '__dict__'):
-                        logger.info("adhoc: form.__dict__=%s", {k:v for k,v in form.__dict__.items() if not k.startswith('_')})
-                    # Try accessing values directly
-                    try:
-                        logger.info("adhoc: form.values=%s", form.values)
-                    except Exception:
-                        pass
-                elif form and isinstance(form, dict):
-                    values = form
-                    logger.info("adhoc: form is dict=%s", values)
-            except Exception as e:
-                logger.info("adhoc: form extraction failed: %s", e)
-                # Dump the whole iq command structure for debugging
-                try:
-                    cmd = iq["command"]
-                    logger.info("adhoc: iq command keys=%s type=%s", 
-                                list(cmd.keys()) if hasattr(cmd, 'keys') else 'N/A',
-                                type(cmd).__name__)
-                except Exception:
-                    pass
-            if not values:
-                try:
-                    values = session.get("values", {})
-                except Exception:
-                    pass
-            logger.info("adhoc: values=%s action=%s", values, action)
-
-            if values:
-                cmd = values.get("command", "")
-                session["payload"] = None
-                session["has_next"] = False
-                session["next"] = None
-                session["status"] = "completed"
-                if cmd == "ping":
-                    session["notes"] = [("info", "Pong!")]
-                    logger.info("adhoc: ping executed")
-                elif cmd == "status":
-                    session["notes"] = [("info", f"Hermes gateway running. JID: {self.jid}")]
-                    logger.info("adhoc: status executed")
-                elif cmd == "help":
-                    session["notes"] = [("info", "Available commands: Status, Help, Ping")]
-                    logger.info("adhoc: help executed")
-                else:
-                    session["notes"] = [("warning", f"Unknown command: {cmd}")]
-                return session
-
-            # Sin datos: mostrar el menu
-            logger.info("adhoc: showing command menu to %s", iq["from"] if iq else "?")
-            form = client["xep_0004"].make_form(
-                ftype="form", title="Hermes Commands", instructions="Choose a command to execute."
-            )
-            form.add_field(
-                var="command",
-                ftype="list-single",
-                label="Command",
-                options=[
-                    {"label": "Status", "value": "status"},
-                    {"label": "Help", "value": "help"},
-                    {"label": "Ping", "value": "ping"},
-                ],
-            )
-            session["payload"] = form
-            session["has_next"] = False
-            session["next"] = None
-            return session
-        except Exception as exc:
-            logger.exception("adhoc: handler error: %s", exc)
-            session["notes"] = [("error", f"Handler error: {exc}")]
-            return session
+    async def _adhoc_simple_result(self, iq: Any, session: Dict[str, Any], note: str) -> Dict[str, Any]:
+        logger.info("adhoc: %s from=%s", note, iq["from"] if iq else "?")
+        session["notes"] = [("info", note)]
+        session["payload"] = None
+        session["has_next"] = False
+        session["next"] = None
+        session["status"] = "completed"
+        return session
 
     # -----------------------------------------------------------------
     # Voice messages via XEP-0447 SFS
