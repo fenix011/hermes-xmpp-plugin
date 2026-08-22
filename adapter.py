@@ -308,10 +308,10 @@ class XmppAdapter(BasePlatformAdapter):
 
         # OMEMO
         omemo_cfg = extra.get("omemo", {})
-        self._omemo_enabled: bool = bool(
+        self._omemo_enabled: bool = (
             omemo_cfg.get("enabled")
-            if isinstance(omemo_cfg, dict) and "enabled" in omemo_cfg
-            else extra.get("omemo_enabled", os.getenv("XMPP_OMEMO_ENABLED", "true"))
+            if isinstance(omemo_cfg, dict) and isinstance(omemo_cfg.get("enabled"), bool)
+            else (extra.get("omemo_enabled", os.getenv("XMPP_OMEMO_ENABLED", "true")) in (True, "true", "1"))
         )
         self._omemo_storage_path: str = str(
             (omemo_cfg.get("storage_path") if isinstance(omemo_cfg, dict) else None)
