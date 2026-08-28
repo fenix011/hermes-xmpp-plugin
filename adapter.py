@@ -270,8 +270,8 @@ class _Account:
     registered plugins, MUC membership, OMEMO storage) lives here, per
     account.
 
-    ``allowed_users`` / ``allow_all_users`` are ``None`` when the account
-    inherits the adapter-wide allow-list instead of defining its own.
+    Extra accounts resolve their inherited settings once, at construction
+    time, so an account always carries its own effective configuration.
     """
 
     jid: str
@@ -280,8 +280,8 @@ class _Account:
     port: int = 5222
     muc_nick: str = "hermes"
     muc_rooms: List[_MucRoom] = field(default_factory=list)
-    allowed_users: Optional[set] = None
-    allow_all_users: Optional[bool] = None
+    allowed_users: set = field(default_factory=set)
+    allow_all_users: bool = False
     omemo_enabled: bool = True
     omemo_storage_path: str = ""
     primary: bool = False
@@ -310,6 +310,33 @@ class _Account:
     @property
     def label(self) -> str:
         return self.bare or "<unconfigured>"
+
+
+# Separator qualifying a chat id with the account that owns it:
+# "bot@example.org::user@example.org". ':' is not legal in a JID localpart or
+# domain (RFC 7622), so "::" can never occur inside a bare JID and is safe as a
+# delimiter. Qualified ids are only produced when more than one account is
+# configured, so single-JID deployments see exactly the chat ids they always did.
+ACCOUNT_SEPARATOR = "::"
+
+
+def _account_view(field_name: str) -> property:
+    """Expose a field of account #1 as a plain adapter attribute.
+
+    This adapter grew up single-account: ``self.client``, ``self.jid``,
+    ``self._registered_plugins`` and friends are read (and in tests written) as
+    ordinary attributes, and the gateway relies on some of them. Rather than
+    keeping a second copy that can drift out of sync with the account record,
+    every such name is a view onto account #1.
+    """
+
+    def getter(self: Any) -> Any:
+        return getattr(self._accounts[0], field_name)
+
+    def setter(self: Any, value: Any) -> None:
+        setattr(self._accounts[0], field_name, value)
+
+    return property(getter, setter)
 
 
 def _parse_accounts_config(value: Any) -> List[Dict[str, Any]]:
@@ -427,51 +454,57 @@ class XmppAdapter(BasePlatformAdapter):
             except (TypeError, ValueError):
                 logger.warning("xmpp: invalid max_message_length %r, using default", _max_len_raw)
 
-        self.jid: str = str(extra.get("jid") or os.getenv("XMPP_JID", ""))
-        self._password: str = str(extra.get("password") or os.getenv("XMPP_PASSWORD", ""))
-        self.host: Optional[str] = extra.get("host") or os.getenv("XMPP_HOST") or None
-        self.port: int = int(extra.get("port") or os.getenv("XMPP_PORT", 5222))
-        self.muc_nick: str = extra.get("muc_nick") or os.getenv("XMPP_MUC_NICK") or self._default_nick()
-        primary_rooms: List[_MucRoom] = _parse_muc_rooms(
-            str(extra.get("muc_rooms") or os.getenv("XMPP_MUC_ROOMS", "")), self.muc_nick
+        # Account #1 comes from the classic single-account config keys. These
+        # are locals, not attributes: the adapter-level names (self.jid,
+        # self.host, ...) are views onto account #1 (see _account_view), so
+        # they only work once self._accounts exists.
+        jid = str(extra.get("jid") or os.getenv("XMPP_JID", ""))
+        password = str(extra.get("password") or os.getenv("XMPP_PASSWORD", ""))
+        host = extra.get("host") or os.getenv("XMPP_HOST") or None
+        port = int(extra.get("port") or os.getenv("XMPP_PORT", 5222))
+        muc_nick = extra.get("muc_nick") or os.getenv("XMPP_MUC_NICK") or self._default_nick()
+        muc_rooms = _parse_muc_rooms(
+            str(extra.get("muc_rooms") or os.getenv("XMPP_MUC_ROOMS", "")), muc_nick
         )
 
         # Allow-list
         allow_all_raw = str(extra.get("allow_all_users", os.getenv("XMPP_ALLOW_ALL_USERS", "")))
-        self.allow_all_users: bool = allow_all_raw.strip().lower() in ("1", "true", "yes")
+        allow_all_users = allow_all_raw.strip().lower() in ("1", "true", "yes")
         allowed_env = str(extra.get("allowed_users") or os.getenv("XMPP_ALLOWED_USERS", "")).strip()
-        self.allowed_users = {j.strip() for j in allowed_env.split(",") if j.strip()}
+        allowed_users = {j.strip() for j in allowed_env.split(",") if j.strip()}
 
         # OMEMO
         omemo_cfg = extra.get("omemo", {})
-        self._omemo_enabled: bool = (
+        omemo_enabled = (
             omemo_cfg.get("enabled")
             if isinstance(omemo_cfg, dict) and isinstance(omemo_cfg.get("enabled"), bool)
             else (extra.get("omemo_enabled", os.getenv("XMPP_OMEMO_ENABLED", "true")) in (True, "true", "1"))
         )
-        self._omemo_storage_path: str = str(
+        omemo_storage_path = str(
             (omemo_cfg.get("storage_path") if isinstance(omemo_cfg, dict) else None)
             or extra.get("omemo_storage_path")
             or os.getenv("XMPP_OMEMO_STORAGE_PATH", "")
         ) or str(Path(os.getenv("HERMES_HOME", os.path.expanduser("~/.hermes"))) / "xmpp_omemo.json")
 
         # ------------------------------------------------------------------
-        # Accounts. Everything parsed above describes the primary account and
-        # doubles as the default for every additional one. Extra accounts come
-        # from `accounts:` in config.yaml, the XMPP_ACCOUNTS JSON env var, or
-        # numbered XMPP_JID_2 / XMPP_PASSWORD_2 env pairs. A single-JID setup
-        # ends up with exactly one account and behaves as it always did.
+        # Accounts. Account #1 doubles as the defaults for every additional
+        # one. Extra accounts come from `accounts:` in config.yaml, the
+        # XMPP_ACCOUNTS JSON env var, or numbered XMPP_JID_2 / XMPP_PASSWORD_2
+        # env pairs. A single-JID setup ends up with exactly one account and
+        # behaves as it always did.
         # ------------------------------------------------------------------
         self._accounts: List[_Account] = [
             _Account(
-                jid=self.jid,
-                password=self._password,
-                host=self.host,
-                port=self.port,
-                muc_nick=self.muc_nick,
-                muc_rooms=primary_rooms,
-                omemo_enabled=self._omemo_enabled,
-                omemo_storage_path=self._omemo_storage_path,
+                jid=jid,
+                password=password,
+                host=host,
+                port=port,
+                muc_nick=muc_nick,
+                muc_rooms=muc_rooms,
+                allowed_users=allowed_users,
+                allow_all_users=allow_all_users,
+                omemo_enabled=omemo_enabled,
+                omemo_storage_path=omemo_storage_path,
                 primary=True,
             )
         ]
@@ -481,24 +514,16 @@ class XmppAdapter(BasePlatformAdapter):
         account_dicts.extend(_parse_accounts_config(os.getenv("XMPP_ACCOUNTS", "")))
         account_dicts.extend(_numbered_accounts_from_env())
         for raw_account in account_dicts:
-            account = self._build_account(raw_account)
+            account = self._build_account(raw_account, self._accounts[0])
             if account is not None:
                 self._accounts.append(account)
 
         # An accounts-only configuration (no XMPP_JID at all) leaves an empty
-        # placeholder as the primary — promote the first real account instead
-        # so the adapter never tries to log in as "".
+        # placeholder as account #1 — promote the first real account instead so
+        # the adapter never tries to log in as "".
         if not self._accounts[0].bare and len(self._accounts) > 1:
             self._accounts.pop(0)
-            promoted = self._accounts[0]
-            promoted.primary = True
-            self.jid = promoted.jid
-            self._password = promoted.password
-            self.host = promoted.host
-            self.port = promoted.port
-            self.muc_nick = promoted.muc_nick
-            self._omemo_enabled = promoted.omemo_enabled
-            self._omemo_storage_path = promoted.omemo_storage_path
+            self._accounts[0].primary = True
 
         # chat_id → account JID, learned from inbound traffic so a reply leaves
         # from the same JID the user actually talked to.
@@ -527,14 +552,27 @@ class XmppAdapter(BasePlatformAdapter):
     # Accounts
     # -----------------------------------------------------------------
 
-    def _build_account(self, raw: Dict[str, Any]) -> Optional[_Account]:
+    def _build_account(self, raw: Dict[str, Any], primary: _Account) -> Optional[_Account]:
         """Build one extra account from a config mapping.
 
-        Returns None (with a warning) for entries that are unusable or
-        duplicate an account we already have.
+        Unset values are inherited from account #1 and resolved here, so every
+        account ends up carrying its own effective configuration. MUC rooms are
+        never inherited — two JIDs joining the same room is a deliberate choice,
+        not a default. Returns None (with a warning) for entries that are
+        unusable or duplicate an account we already have.
         """
         jid = str(raw.get("jid") or "").strip()
         password = str(raw.get("password") or "").strip()
+        if not password:
+            # config.yaml can name an env var instead of inlining the secret.
+            env_name = str(raw.get("password_env") or "").strip()
+            if env_name:
+                password = os.getenv(env_name, "").strip()
+                if not password:
+                    logger.warning(
+                        "xmpp: password_env %s is empty or unset for account %s",
+                        env_name, jid or "<no jid>",
+                    )
         if not jid or not password:
             logger.warning(
                 "xmpp: skipping account entry without both jid and password: %s",
@@ -548,37 +586,46 @@ class XmppAdapter(BasePlatformAdapter):
 
         # Extra accounts default to their own localpart as MUC nick so two of
         # our JIDs can sit in the same room without colliding on "hermes".
-        nick = str(raw.get("muc_nick") or "").strip() or bare.split("@", 1)[0] or self.muc_nick
+        nick = str(raw.get("muc_nick") or "").strip() or bare.split("@", 1)[0] or primary.muc_nick
         muc_rooms = _parse_muc_rooms(_csv(raw.get("muc_rooms")), nick)
 
-        allowed_users: Optional[set] = None
         if raw.get("allowed_users") not in (None, ""):
             allowed_users = {
                 j.strip() for j in _csv(raw.get("allowed_users")).split(",") if j.strip()
             }
-        allow_all_users: Optional[bool] = None
+        else:
+            allowed_users = set(primary.allowed_users)
         if raw.get("allow_all_users") not in (None, ""):
             value = raw["allow_all_users"]
             allow_all_users = value if isinstance(value, bool) else _truthy(value)
+        else:
+            allow_all_users = primary.allow_all_users
 
-        omemo_enabled = self._omemo_enabled
         if raw.get("omemo_enabled") not in (None, ""):
             value = raw["omemo_enabled"]
             omemo_enabled = value if isinstance(value, bool) else _truthy(value)
+        else:
+            omemo_enabled = primary.omemo_enabled
         omemo_storage_path = str(raw.get("omemo_storage_path") or "").strip() or _omemo_path_for(
-            self._omemo_storage_path, bare
+            primary.omemo_storage_path, bare
         )
+        if any(omemo_storage_path == a.omemo_storage_path for a in self._accounts):
+            logger.warning(
+                "xmpp: account %s shares an OMEMO storage path with another account; "
+                "device keys will collide — give it its own omemo_storage_path",
+                bare,
+            )
 
         try:
-            port = int(raw.get("port") or self.port)
+            port = int(raw.get("port") or primary.port)
         except (TypeError, ValueError):
-            logger.warning("xmpp: invalid port for account %s, using 5222", bare)
-            port = 5222
+            logger.warning("xmpp: invalid port for account %s, using %s", bare, primary.port)
+            port = primary.port
 
         return _Account(
             jid=jid,
             password=password,
-            host=str(raw.get("host") or "").strip() or self.host,
+            host=str(raw.get("host") or "").strip() or primary.host,
             port=port,
             muc_nick=nick,
             muc_rooms=muc_rooms,
@@ -596,6 +643,10 @@ class XmppAdapter(BasePlatformAdapter):
     @property
     def primary_account(self) -> _Account:
         return self._accounts[0]
+
+    @property
+    def multi_account(self) -> bool:
+        return len(self._accounts) > 1
 
     def _account_by_jid(self, jid: Any) -> Optional[_Account]:
         if not jid:
@@ -624,112 +675,104 @@ class XmppAdapter(BasePlatformAdapter):
         }
         if not nicks:
             nicks = {a.muc_nick for a in self._accounts if a.muc_nick}
-            nicks.add(self.muc_nick)
         return {n for n in nicks if n}
 
-    def _allowed_users_for(self, account: _Account) -> set:
-        """Effective DM allow-list for an account (adapter-wide unless overridden)."""
-        return self.allowed_users if account.allowed_users is None else account.allowed_users
-
-    def _allow_all_for(self, account: _Account) -> bool:
-        return self.allow_all_users if account.allow_all_users is None else account.allow_all_users
-
-    # An explicit routing prefix for outbound targets: "bot2@example.org|user@example.org"
-    # sends to user@example.org from the bot2 account. Used by cron /
-    # send_message targets where no inbound message has taught us a route yet.
-    ACCOUNT_SEPARATOR = "|"
+    # -----------------------------------------------------------------
+    # Routing between accounts
+    # -----------------------------------------------------------------
 
     def _split_target(self, chat_id: Any) -> tuple:
-        """Split an optional ``account_jid|chat_id`` routing prefix."""
-        if isinstance(chat_id, str) and self.ACCOUNT_SEPARATOR in chat_id:
-            prefix, _, rest = chat_id.partition(self.ACCOUNT_SEPARATOR)
-            account = self._account_by_jid(prefix.strip())
-            if account is not None and rest.strip():
-                return account, rest.strip()
-        return None, chat_id
+        """Split an ``account_jid::chat_id`` qualified chat id."""
+        if not isinstance(chat_id, str) or ACCOUNT_SEPARATOR not in chat_id:
+            return None, chat_id
+        account_jid, _, target = chat_id.partition(ACCOUNT_SEPARATOR)
+        account = self._account_by_jid(account_jid.strip())
+        if account is None:
+            logger.warning("xmpp: unknown account %r in chat id %r", account_jid, chat_id)
+            return None, (target.strip() or chat_id)
+        return account, target.strip()
 
     def _resolve(self, chat_id: Any, metadata: Optional[Dict[str, Any]] = None) -> tuple:
-        """Pick the account an outbound message should leave from.
+        """Map an outbound chat id to (account, plain chat id).
 
-        Order: explicit ``account|chat`` prefix, explicit metadata, the route
-        learned when the conversation last came in, the account that owns the
-        MUC room, the only account that allow-lists this user, primary.
+        Order of preference:
+          1. an explicit ``account_jid::chat_id`` prefix,
+          2. an explicit account in the message metadata,
+          3. the account that last exchanged messages with this peer/room,
+          4. the account configured to join that MUC,
+          5. the account whose allow-list contains the peer,
+          6. an account on the same domain as the peer,
+          7. account #1.
         """
-        account, chat_id = self._split_target(chat_id)
-        if account is None and isinstance(metadata, dict):
+        account, target = self._split_target(chat_id)
+        if account is not None:
+            return account, target
+        if not self.multi_account:
+            return self._accounts[0], target
+        if isinstance(metadata, dict):
             account = self._account_by_jid(
                 metadata.get("xmpp_account") or metadata.get("account")
             )
-        if account is None:
-            account = self._account_by_jid(self._chat_routes.get(chat_id))
-        if account is None:
-            account = self._account_by_jid(self._muc_owner.get(chat_id))
-        if account is None and len(self._accounts) > 1:
-            bare = self._bare(str(chat_id))
-            matches = [a for a in self._accounts if bare in self._allowed_users_for(a)]
-            if len(matches) == 1:
-                account = matches[0]
-        return account or self._accounts[0], chat_id
+            if account is not None:
+                return account, target
+        routed = self._account_by_jid(self._chat_routes.get(target))
+        if routed is not None:
+            return routed, target
+        for candidate in self._accounts:
+            if target in candidate.known_mucs:
+                return candidate, target
+        owner = self._account_by_jid(self._muc_owner.get(target))
+        if owner is not None:
+            return owner, target
+        bare = self._bare(str(target))
+        for candidate in self._accounts:
+            if bare in candidate.allowed_users:
+                return candidate, target
+        if "@" in bare:
+            domain = bare.split("@", 1)[-1]
+            for candidate in self._accounts:
+                if candidate.bare.split("@", 1)[-1] == domain:
+                    return candidate, target
+        logger.debug(
+            "xmpp: no account owns %s, falling back to %s", target, self._accounts[0].label
+        )
+        return self._accounts[0], target
 
-    # The attributes below are single-account views onto the primary account.
-    # They keep the pre-multi-JID API (and the gateway's health checks) working
+    def _qualified(self, account: _Account, chat_id: str) -> str:
+        """The chat id as Hermes sees it.
+
+        With several JIDs online the same peer can talk to more than one of
+        them, so the owning account is encoded into the chat id. That keeps
+        Hermes sessions separate per bot JID and makes replies route back
+        deterministically instead of following whoever spoke last.
+        Single-account setups keep the bare chat id they always had.
+        """
+        if not self.multi_account:
+            return chat_id
+        return f"{account.bare}{ACCOUNT_SEPARATOR}{chat_id}"
+
+    # The attributes below are single-account views onto account #1. They keep
+    # the pre-multi-JID API (and the gateway's health checks) working
     # unchanged; per-account code uses the _Account fields directly.
 
-    @property
-    def client(self) -> Optional[Any]:
-        return self._accounts[0].client
-
-    @client.setter
-    def client(self, value: Optional[Any]) -> None:
-        self._accounts[0].client = value
-
-    @property
-    def muc_rooms(self) -> List[_MucRoom]:
-        return self._accounts[0].muc_rooms
-
-    @muc_rooms.setter
-    def muc_rooms(self, value: List[_MucRoom]) -> None:
-        self._accounts[0].muc_rooms = value
-
-    @property
-    def _process_task(self) -> Optional[Any]:
-        return self._accounts[0].process_task
-
-    @_process_task.setter
-    def _process_task(self, value: Optional[Any]) -> None:
-        self._accounts[0].process_task = value
-
-    @property
-    def _session_ready(self) -> Optional[asyncio.Event]:
-        return self._accounts[0].session_ready
-
-    @_session_ready.setter
-    def _session_ready(self, value: Optional[asyncio.Event]) -> None:
-        self._accounts[0].session_ready = value
-
-    @property
-    def _registered_plugins(self) -> set:
-        return self._accounts[0].registered_plugins
-
-    @_registered_plugins.setter
-    def _registered_plugins(self, value: set) -> None:
-        self._accounts[0].registered_plugins = value
-
-    @property
-    def _known_mucs(self) -> set:
-        return self._accounts[0].known_mucs
-
-    @_known_mucs.setter
-    def _known_mucs(self, value: set) -> None:
-        self._accounts[0].known_mucs = value
-
-    @property
-    def _known_dms(self) -> set:
-        return self._accounts[0].known_dms
-
-    @_known_dms.setter
-    def _known_dms(self, value: set) -> None:
-        self._accounts[0].known_dms = value
+    client = _account_view("client")
+    jid = _account_view("jid")
+    _password = _account_view("password")
+    host = _account_view("host")
+    port = _account_view("port")
+    muc_nick = _account_view("muc_nick")
+    muc_rooms = _account_view("muc_rooms")
+    allowed_users = _account_view("allowed_users")
+    allow_all_users = _account_view("allow_all_users")
+    _known_mucs = _account_view("known_mucs")
+    _known_dms = _account_view("known_dms")
+    _registered_plugins = _account_view("registered_plugins")
+    _session_ready = _account_view("session_ready")
+    _process_task = _account_view("process_task")
+    _omemo_enabled = _account_view("omemo_enabled")
+    _omemo_storage_path = _account_view("omemo_storage_path")
+    _omemo_initialized = _account_view("omemo_initialized")
+    _omemo_initialized_occurred = _account_view("omemo_initialized_occurred")
 
     @property
     def _self_bare(self) -> str:
@@ -737,16 +780,8 @@ class XmppAdapter(BasePlatformAdapter):
 
     @_self_bare.setter
     def _self_bare(self, value: str) -> None:
-        self.jid = value
+        # _Account derives .bare from .jid, so there is only ever one copy.
         self._accounts[0].jid = value
-
-    @property
-    def _omemo_initialized(self) -> Optional[asyncio.Event]:
-        return self._accounts[0].omemo_initialized
-
-    @property
-    def _omemo_initialized_occurred(self) -> bool:
-        return self._accounts[0].omemo_initialized_occurred
 
     # -----------------------------------------------------------------
     # Lifecycle
@@ -1101,7 +1136,7 @@ class XmppAdapter(BasePlatformAdapter):
                 self._chat_routes[chat_id] = account.bare
 
             source = self.build_source(
-                chat_id=chat_id,
+                chat_id=self._qualified(account, chat_id),
                 chat_type=chat_type,
                 user_id=user_id,
                 user_name=user_name,
@@ -1160,7 +1195,7 @@ class XmppAdapter(BasePlatformAdapter):
             for room in candidate.muc_rooms:
                 if room.room == room_bare:
                     return room.nick or candidate.muc_nick
-        return (account or self._accounts[0]).muc_nick or self.muc_nick
+        return (account or self._accounts[0]).muc_nick
 
     def _is_authorized(
         self,
@@ -1171,14 +1206,13 @@ class XmppAdapter(BasePlatformAdapter):
         account: Optional[_Account] = None,
     ) -> bool:
         account = account or self._accounts[0]
-        if self._allow_all_for(account):
+        if account.allow_all_users:
             return True
         if chat_type == "group":
             return chat_id in account.known_mucs
-        allowed = self._allowed_users_for(account)
-        if not allowed:
+        if not account.allowed_users:
             return False
-        return self._bare(user_jid) in allowed
+        return self._bare(user_jid) in account.allowed_users
 
     # -----------------------------------------------------------------
     # Outbound
@@ -1692,9 +1726,8 @@ class XmppAdapter(BasePlatformAdapter):
         sender = getattr(getattr(event, "source", None), "user_id", None)
         chat_id = getattr(getattr(event, "source", None), "chat_id", "")
         account, _chat_id = self._resolve(chat_id)
-        if sender and not self._allow_all_for(account):
-            allowed = self._allowed_users_for(account)
-            if allowed and self._bare(sender) not in allowed:
+        if sender and not account.allow_all_users:
+            if account.allowed_users and self._bare(sender) not in account.allowed_users:
                 return False
         return True
 

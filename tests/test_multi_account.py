@@ -13,6 +13,7 @@ import asyncio
 import json
 import sys
 import unittest.mock
+import os
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -91,8 +92,7 @@ XMPP_ENV = [
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    """Start every test from a known-empty XMPP environment."""
-    import os
+    """Start (and leave) every test with a known-empty XMPP environment."""
     for name in list(os.environ):
         if name.startswith("XMPP_"):
             monkeypatch.delenv(name, raising=False)
@@ -101,6 +101,11 @@ def clean_env(monkeypatch):
     captured_handle_calls.clear()
     yield
     captured_handle_calls.clear()
+    # _apply_yaml_config writes os.environ directly, which monkeypatch does not
+    # roll back — clear it here so nothing leaks into other test modules.
+    for name in list(os.environ):
+        if name.startswith("XMPP_"):
+            del os.environ[name]
 
 
 class Config:
@@ -271,8 +276,8 @@ def test_per_account_allow_list_overrides_global():
                       "allowed_users": ["mom@example.org"]}],
     }))
     primary, mom = a.accounts
-    assert a._allowed_users_for(primary) == {"sam@example.org"}
-    assert a._allowed_users_for(mom) == {"mom@example.org"}
+    assert primary.allowed_users == {"sam@example.org"}
+    assert mom.allowed_users == {"mom@example.org"}
     assert a._is_authorized(chat_type="dm", chat_id="mom@example.org",
                             user_jid="mom@example.org", account=mom) is True
     assert a._is_authorized(chat_type="dm", chat_id="mom@example.org",
@@ -318,7 +323,7 @@ async def test_unknown_chat_falls_back_to_primary_account(two_accounts):
 @pytest.mark.asyncio
 async def test_explicit_account_prefix_selects_the_sender(two_accounts):
     a = two_accounts
-    result = await a.send(chat_id="second@example.org|user@example.org", content="cron says hi")
+    result = await a.send(chat_id="second@example.org::user@example.org", content="cron says hi")
     assert result.success is True
     a.accounts[1].client.make_message.assert_called_once()
     # The prefix is stripped before the stanza is addressed.
@@ -529,7 +534,6 @@ def test_apply_yaml_config_exports_accounts_to_env(monkeypatch):
         ],
     })
     assert extra["accounts"][0]["jid"] == "second@example.org"
-    import os
     exported = json.loads(os.environ["XMPP_ACCOUNTS"])
     # List-valued keys are flattened so the env round-trip stays lossless.
     assert exported[0]["muc_rooms"] == "a@conference.example.org,b@conference.example.org"
@@ -546,3 +550,151 @@ def test_accounts_only_config_promotes_first_account(monkeypatch):
     assert a.accounts[0].primary is True
     assert a.jid == "first@example.org"
     assert a._password == "pw1"
+
+
+# -----------------------------------------------------------------
+# Chat-id qualification
+# -----------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_inbound_chat_id_is_qualified_per_account(two_accounts):
+    """Two bots, one user: Hermes must see two conversations, not one."""
+    a = two_accounts
+    await a._on_message(_stanza(type="chat", body="to bot A", from_jid="sam@example.org", id="1"),
+                        a.accounts[0])
+    await a._on_message(_stanza(type="chat", body="to bot B", from_jid="sam@example.org", id="2"),
+                        a.accounts[1])
+    chat_ids = [e.source.chat_id for e in captured_handle_calls]
+    assert chat_ids == [
+        "bot@example.org::sam@example.org",
+        "second@example.org::sam@example.org",
+    ]
+    # The user id stays a plain JID — only the chat id carries the account.
+    assert captured_handle_calls[0].source.user_id == "sam@example.org"
+
+
+@pytest.mark.asyncio
+async def test_single_account_chat_ids_are_never_qualified():
+    a = _wire(adapter.XmppAdapter(Config({
+        "jid": "bot@example.org", "password": "pw", "allow_all_users": "true",
+    })))
+    await a._on_message(_stanza(type="chat", body="hi", from_jid="sam@example.org", id="1"),
+                        a.accounts[0])
+    assert captured_handle_calls[0].source.chat_id == "sam@example.org"
+
+
+@pytest.mark.asyncio
+async def test_reply_to_a_qualified_chat_id_round_trips(two_accounts):
+    """The id Hermes got back must address the right account and peer."""
+    a = two_accounts
+    await a._on_message(_stanza(type="chat", body="hi", from_jid="sam@example.org", id="1"),
+                        a.accounts[1])
+    qualified = captured_handle_calls[0].source.chat_id
+
+    result = await a.send(chat_id=qualified, content="pong")
+    assert result.success is True
+    a.accounts[1].client.make_message.assert_called_once()
+    # The account prefix never reaches the wire.
+    assert a.accounts[1].client.make_message.call_args.kwargs["mto"] == "sam@example.org"
+    a.accounts[0].client.make_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unknown_account_prefix_falls_back_to_routing(two_accounts):
+    a = two_accounts
+    result = await a.send(chat_id="ghost@example.org::user@example.org", content="hi")
+    assert result.success is True
+    # Unknown prefix is stripped and the target resolved normally.
+    assert a.accounts[0].client.make_message.call_args.kwargs["mto"] == "user@example.org"
+
+
+def test_qualified_ids_only_appear_with_several_accounts():
+    single = adapter.XmppAdapter(Config({"jid": "bot@example.org", "password": "pw"}))
+    assert single.multi_account is False
+    assert single._qualified(single.accounts[0], "sam@example.org") == "sam@example.org"
+
+
+# -----------------------------------------------------------------
+# Inheritance from account #1
+# -----------------------------------------------------------------
+
+def test_extra_account_inherits_primary_settings():
+    a = adapter.XmppAdapter(Config({
+        "jid": "bot@example.org", "password": "pw",
+        "host": "xmpp.example.org", "port": 5223,
+        "allowed_users": "sam@example.org",
+        "allow_all_users": "true",
+        "omemo_enabled": False,
+        "accounts": [{"jid": "second@example.org", "password": "pw2"}],
+    }))
+    second = a.accounts[1]
+    assert second.host == "xmpp.example.org"
+    assert second.port == 5223
+    assert second.allowed_users == {"sam@example.org"}
+    assert second.allow_all_users is True
+    assert second.omemo_enabled is False
+    # MUC rooms are never inherited — sharing a room has to be deliberate.
+    assert second.muc_rooms == []
+
+
+def test_extra_account_explicit_values_win():
+    a = adapter.XmppAdapter(Config({
+        "jid": "bot@example.org", "password": "pw",
+        "host": "xmpp.example.org", "port": 5223, "allow_all_users": "true",
+        "accounts": [{"jid": "second@other.org", "password": "pw2",
+                      "host": "xmpp.other.org", "port": 5222,
+                      "allow_all_users": False, "allowed_users": ["mom@other.org"]}],
+    }))
+    second = a.accounts[1]
+    assert (second.host, second.port) == ("xmpp.other.org", 5222)
+    assert second.allow_all_users is False
+    assert second.allowed_users == {"mom@other.org"}
+
+
+def test_account_password_can_come_from_an_env_var(monkeypatch):
+    """config.yaml can name an env var instead of inlining the secret."""
+    monkeypatch.setenv("SECOND_BOT_PASSWORD", "from-env")
+    a = adapter.XmppAdapter(Config({
+        "jid": "bot@example.org", "password": "pw",
+        "accounts": [{"jid": "second@example.org", "password_env": "SECOND_BOT_PASSWORD"}],
+    }))
+    assert a.accounts[1].password == "from-env"
+
+
+def test_account_with_unset_password_env_is_skipped(monkeypatch):
+    monkeypatch.delenv("MISSING_PASSWORD", raising=False)
+    a = adapter.XmppAdapter(Config({
+        "jid": "bot@example.org", "password": "pw",
+        "accounts": [{"jid": "second@example.org", "password_env": "MISSING_PASSWORD"}],
+    }))
+    assert len(a.accounts) == 1
+
+
+def test_route_by_domain_before_falling_back_to_primary():
+    a = _wire(adapter.XmppAdapter(Config({
+        "jid": "bot@example.org", "password": "pw",
+        "accounts": [{"jid": "bot@other.org", "password": "pw2"}],
+    })))
+    # Nobody has talked to this peer yet, but one account lives on its server.
+    account, chat_id = a._resolve("stranger@other.org")
+    assert account.bare == "bot@other.org"
+    assert chat_id == "stranger@other.org"
+    # Unknown domain still lands on account #1.
+    assert a._resolve("stranger@elsewhere.org")[0].bare == "bot@example.org"
+
+
+# -----------------------------------------------------------------
+# Adapter-level attributes are views onto account #1
+# -----------------------------------------------------------------
+
+def test_single_account_attributes_are_views_on_account_one():
+    a = adapter.XmppAdapter(Config({"jid": "bot@example.org", "password": "pw"}))
+    account = a.accounts[0]
+    a.muc_nick = "renamed"
+    assert account.muc_nick == "renamed"
+    account.allowed_users = {"sam@example.org"}
+    assert a.allowed_users == {"sam@example.org"}
+    a._self_bare = "other@example.org"
+    # .bare is derived from .jid, so there is only ever one copy to update.
+    assert account.jid == "other@example.org"
+    assert a._self_bare == "other@example.org"

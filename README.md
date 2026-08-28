@@ -171,17 +171,24 @@ xmpp:
     - sam@example.org
   accounts:
     - jid: hermes-support@example.org
-      password: ${XMPP_SUPPORT_PASSWORD}
+      password_env: XMPP_SUPPORT_PASSWORD   # or `password:` inline
       muc_rooms:
         - support@conference.example.org
       allowed_users:
         - mom@example.org
 ```
 
+`password_env` names an environment variable to read the password from, so
+secrets can stay out of config.yaml.
+
 ### How multiple accounts behave
 
-- **Replies follow the inbound account.** The adapter remembers which JID a
-  conversation arrived on and answers from that same JID.
+- **Each bot JID gets its own Hermes session.** With more than one account
+  configured, chat ids handed to Hermes are qualified with the account that
+  received the message (`hermes-support@example.org::sam@example.org`), so one
+  person messaging two of your bots gets two separate conversations rather than
+  one shared thread. Replies leave from the JID in the prefix. Single-account
+  setups keep bare chat ids exactly as before.
 - **One account failing does not take the gateway down.** A bad password on one
   JID is logged as an error; the other accounts stay connected. The platform is
   only marked failed when *every* account fails.
@@ -196,20 +203,24 @@ xmpp:
 - **Nicknames default per account.** An extra account joins MUC rooms as its own
   localpart instead of `hermes`, so two of your JIDs don't collide on a nick.
 - **Allow-lists can be per account.** `allowed_users` on an account replaces the
-  global list for that JID only; leave it out to inherit the global one.
+  global list for that JID only; leave it out to inherit the global one. Host,
+  port and the OMEMO switch are inherited the same way; MUC rooms never are,
+  since two JIDs sharing a room should be a deliberate choice.
 
 ### Picking the sending account explicitly
 
 Cron jobs and `send_message` have no inbound message to route from. Prefix the
-target with `account_jid|` to choose the sender:
+target with `account_jid::` to choose the sender:
 
 ```env
-XMPP_HOME_CHANNEL=hermes-support@example.org|sam@example.org
+XMPP_HOME_CHANNEL=hermes-support@example.org::sam@example.org
 ```
 
-Without a prefix, an unseen chat is sent from the primary account (or from the
-one account whose `allowed_users` lists that JID). The one-shot sender only
-connects the account it needs, not all of them.
+(`:` can't appear in a JID, so `::` is unambiguous.) An unprefixed target is
+resolved in this order: the account that last talked to that peer, the account
+that joined that MUC, the account whose `allowed_users` lists the peer, an
+account on the same domain as the peer, then the first account. The one-shot
+sender only connects the account it needs, not all of them.
 
 ## Multiple Hermes profiles
 
@@ -252,7 +263,10 @@ supporting XEP-0444, XEP-0461, and XEP-0394.
 - One JID of several never connects: check the gateway log for
   `xmpp: account <jid> failed to connect` — the other accounts keep running.
 - Reply came from the wrong JID: the chat had not been seen on any account
-  yet, so it went out from the primary. Use an `account_jid|chat_id` target.
+  yet, so it fell through to the domain/primary fallback. Use an
+  `account_jid::chat_id` target.
+- Conversations restarted after adding a second JID: chat ids become qualified
+  once more than one account is configured, so Hermes sees them as new chats.
 
 ## Features in depth
 

@@ -58,9 +58,9 @@ optional_env:
     description: >
       JSON array of extra accounts to log in as, e.g.
       [{"jid":"b@example.org","password":"pw"}]. Each entry accepts the same
-      keys as the primary account (jid, password, host, port, muc_rooms,
-      muc_nick, allowed_users, allow_all_users, omemo_enabled,
-      omemo_storage_path); omitted keys are inherited.
+      keys as the primary account (jid, password or password_env, host, port,
+      muc_rooms, muc_nick, allowed_users, allow_all_users, omemo_enabled,
+      omemo_storage_path); omitted keys are inherited except muc_rooms.
     prompt: Extra XMPP accounts (JSON)
     password: true
   - name: XMPP_JID_2
