@@ -6,6 +6,18 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Multiple JIDs per gateway**: the adapter now runs one slixmpp client per
+  configured account instead of a single one, so a gateway can be reachable on
+  several JIDs at the same time. Extra accounts come from `accounts:` in
+  config.yaml, an `XMPP_ACCOUNTS` JSON array, or numbered
+  `XMPP_JID_2` / `XMPP_PASSWORD_2` env pairs, and inherit the primary account's
+  settings for anything they don't override. Replies leave from the JID the
+  message arrived on; cron / `send_message` targets can select an account with
+  an `account_jid|chat_id` prefix. Per-account OMEMO storage, MUC nicknames and
+  allow-lists are kept separate, a shared MUC room is handled by exactly one
+  account, messages from our own JIDs are ignored (no bot-to-bot loops), and one
+  account failing to connect no longer takes the whole platform down.
+
 - **Automatic long-message splitting**: Outbound messages longer than
   `MAX_MESSAGE_LENGTH` (default 10000 chars) are split into multiple stanzas on
   word/code-fence boundaries instead of being truncated. Applies to plaintext,

@@ -128,15 +128,101 @@ yet, messages fall back to plaintext (with a log warning).
 MUC OMEMO is supported when all participants have compatible devices, but group
 encryption reliability varies by client. 1:1 encryption is the primary use case.
 
+## Multiple JIDs in one gateway
+
+One gateway process can log in as several JIDs at once. The adapter runs a
+separate slixmpp client per account, and a reply always leaves from the JID the
+user actually messaged.
+
+Three ways to configure extra accounts — use whichever fits your setup:
+
+**Numbered env vars** (easiest in `.env`):
+
+```env
+XMPP_JID=hermes@example.org
+XMPP_PASSWORD=first-password
+
+XMPP_JID_2=hermes-support@example.org
+XMPP_PASSWORD_2=second-password
+XMPP_MUC_ROOMS_2=support@conference.example.org
+XMPP_ALLOWED_USERS_2=sam@example.org,mom@example.org
+```
+
+Every per-account key is optional except the JID and password:
+`XMPP_HOST_N`, `XMPP_PORT_N`, `XMPP_MUC_ROOMS_N`, `XMPP_MUC_NICK_N`,
+`XMPP_ALLOWED_USERS_N`, `XMPP_ALLOW_ALL_USERS_N`, `XMPP_OMEMO_ENABLED_N`,
+`XMPP_OMEMO_STORAGE_PATH_N`. Anything you leave out is inherited from the
+primary account's setting.
+
+**A JSON array** in `XMPP_ACCOUNTS` (useful when passwords contain commas):
+
+```env
+XMPP_ACCOUNTS=[{"jid":"a@example.org","password":"pw1"},{"jid":"b@example.org","password":"pw2"}]
+```
+
+**config.yaml**:
+
+```yaml
+xmpp:
+  enabled: true
+  jid: hermes@example.org
+  password: ${XMPP_PASSWORD}
+  allowed_users:
+    - sam@example.org
+  accounts:
+    - jid: hermes-support@example.org
+      password: ${XMPP_SUPPORT_PASSWORD}
+      muc_rooms:
+        - support@conference.example.org
+      allowed_users:
+        - mom@example.org
+```
+
+### How multiple accounts behave
+
+- **Replies follow the inbound account.** The adapter remembers which JID a
+  conversation arrived on and answers from that same JID.
+- **One account failing does not take the gateway down.** A bad password on one
+  JID is logged as an error; the other accounts stay connected. The platform is
+  only marked failed when *every* account fails.
+- **MUC rooms are owned by one account.** If two accounts list the same room,
+  only the first one configured joins it, so a room message is never handled or
+  answered twice.
+- **Accounts never talk to each other.** Messages from any of your own JIDs are
+  ignored, so two Hermes accounts can't get stuck in a reply loop.
+- **OMEMO storage is per account.** Device keys belong to a JID, so each account
+  gets its own storage file (`xmpp_omemo.bot2_example_org.json` next to the
+  primary one) unless you set `XMPP_OMEMO_STORAGE_PATH_N` explicitly.
+- **Nicknames default per account.** An extra account joins MUC rooms as its own
+  localpart instead of `hermes`, so two of your JIDs don't collide on a nick.
+- **Allow-lists can be per account.** `allowed_users` on an account replaces the
+  global list for that JID only; leave it out to inherit the global one.
+
+### Picking the sending account explicitly
+
+Cron jobs and `send_message` have no inbound message to route from. Prefix the
+target with `account_jid|` to choose the sender:
+
+```env
+XMPP_HOME_CHANNEL=hermes-support@example.org|sam@example.org
+```
+
+Without a prefix, an unseen chat is sent from the primary account (or from the
+one account whose `allowed_users` lists that JID). The one-shot sender only
+connects the account it needs, not all of them.
+
 ## Multiple Hermes profiles
 
-XMPP is nice for profile isolation because you can create one JID per profile:
+If you want fully separate memory, sessions, and gateway processes, run one
+Hermes profile per JID instead:
 
 - `sam-hermes@example.org` for your profile
 - `mom-hermes@example.org` for Mom's profile
 - `dad-hermes@example.org` for Dad's profile
 
 Each Hermes profile gets its own `.env`, memory, sessions, and gateway process.
+Multiple JIDs in one gateway (above) share one Hermes brain; separate profiles
+do not.
 
 ## Server notes
 
@@ -163,6 +249,10 @@ supporting XEP-0444, XEP-0461, and XEP-0394.
 - HTTP upload failure: enable XEP-0363 on the server and check max file size.
 - DM rejected: add your bare JID to `XMPP_ALLOWED_USERS`.
 - MUC silent: add room to `XMPP_MUC_ROOMS` and invite the bot.
+- One JID of several never connects: check the gateway log for
+  `xmpp: account <jid> failed to connect` — the other accounts keep running.
+- Reply came from the wrong JID: the chat had not been seen on any account
+  yet, so it went out from the primary. Use an `account_jid|chat_id` target.
 
 ## Features in depth
 

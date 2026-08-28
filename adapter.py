@@ -18,8 +18,9 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
@@ -256,6 +257,141 @@ def _parse_muc_rooms(value: str, default_nick: Optional[str]) -> List[_MucRoom]:
 
 
 # ----------------------------------------------------------------
+# Accounts (multi-JID support)
+# ----------------------------------------------------------------
+
+@dataclass
+class _Account:
+    """One XMPP account the adapter is logged in as.
+
+    The adapter runs a separate slixmpp client per account, so a single
+    gateway process can be reachable on several JIDs at once. Everything that
+    used to be adapter-wide connection state (client handle, session event,
+    registered plugins, MUC membership, OMEMO storage) lives here, per
+    account.
+
+    ``allowed_users`` / ``allow_all_users`` are ``None`` when the account
+    inherits the adapter-wide allow-list instead of defining its own.
+    """
+
+    jid: str
+    password: str
+    host: Optional[str] = None
+    port: int = 5222
+    muc_nick: str = "hermes"
+    muc_rooms: List[_MucRoom] = field(default_factory=list)
+    allowed_users: Optional[set] = None
+    allow_all_users: Optional[bool] = None
+    omemo_enabled: bool = True
+    omemo_storage_path: str = ""
+    primary: bool = False
+
+    # Runtime state, populated by connect()
+    client: Optional[Any] = None
+    process_task: Optional[Any] = None
+    session_ready: Optional[asyncio.Event] = None
+    registered_plugins: set = field(default_factory=set)
+    known_mucs: set = field(default_factory=set)
+    known_dms: set = field(default_factory=set)
+    omemo_initialized: Optional[asyncio.Event] = None
+    omemo_initialized_occurred: bool = False
+    connected: bool = False
+
+    def __post_init__(self) -> None:
+        if self.omemo_initialized is None:
+            self.omemo_initialized = asyncio.Event()
+        if not self.known_mucs:
+            self.known_mucs = {r.room for r in self.muc_rooms}
+
+    @property
+    def bare(self) -> str:
+        return self.jid.split("/", 1)[0] if "/" in self.jid else self.jid
+
+    @property
+    def label(self) -> str:
+        return self.bare or "<unconfigured>"
+
+
+def _parse_accounts_config(value: Any) -> List[Dict[str, Any]]:
+    """Normalise an ``accounts`` config value into a list of mappings.
+
+    Accepts a list of mappings (config.yaml), a single mapping, or a JSON
+    array string (the ``XMPP_ACCOUNTS`` env var). Bad input is logged and
+    skipped rather than taking the gateway down at import time.
+    """
+    if not value:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        try:
+            value = json.loads(text)
+        except ValueError:
+            logger.warning("xmpp: accounts value is not valid JSON, ignoring it")
+            return []
+    if isinstance(value, dict):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        logger.warning("xmpp: accounts config must be a list, got %s", type(value).__name__)
+        return []
+    accounts: List[Dict[str, Any]] = []
+    for item in value:
+        if isinstance(item, dict):
+            accounts.append(dict(item))
+        else:
+            logger.warning("xmpp: ignoring non-mapping account entry %r", item)
+    return accounts
+
+
+# Numbered env vars for extra accounts: XMPP_JID_2 / XMPP_PASSWORD_2, ...
+_NUMBERED_ACCOUNT_ENV = (
+    ("XMPP_JID_", "jid"),
+    ("XMPP_PASSWORD_", "password"),
+    ("XMPP_HOST_", "host"),
+    ("XMPP_PORT_", "port"),
+    ("XMPP_MUC_ROOMS_", "muc_rooms"),
+    ("XMPP_MUC_NICK_", "muc_nick"),
+    ("XMPP_ALLOWED_USERS_", "allowed_users"),
+    ("XMPP_ALLOW_ALL_USERS_", "allow_all_users"),
+    ("XMPP_OMEMO_ENABLED_", "omemo_enabled"),
+    ("XMPP_OMEMO_STORAGE_PATH_", "omemo_storage_path"),
+)
+
+
+def _numbered_accounts_from_env(env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+    """Collect ``XMPP_JID_2`` / ``XMPP_PASSWORD_2`` style account definitions.
+
+    Any index is accepted; entries come back ordered numerically so an .env
+    file reads the way it was written.
+    """
+    source = os.environ if env is None else env
+    found: Dict[int, Dict[str, Any]] = {}
+    for name, value in source.items():
+        for prefix, key in _NUMBERED_ACCOUNT_ENV:
+            if not name.startswith(prefix):
+                continue
+            suffix = name[len(prefix):]
+            if not suffix.isdigit():
+                continue
+            found.setdefault(int(suffix), {})[key] = value
+            break
+    return [found[index] for index in sorted(found)]
+
+
+def _omemo_path_for(base_path: str, jid: str) -> str:
+    """Derive a per-account OMEMO storage path from the primary account's.
+
+    OMEMO device keys are per-JID: two accounts sharing one storage file
+    would clobber each other's identity, so every extra account gets a
+    sibling file tagged with its JID.
+    """
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", str(jid)).strip("_") or "account"
+    path = Path(base_path)
+    return str(path.with_name(f"{path.stem}.{slug}{path.suffix or '.json'}"))
+
+
+# ----------------------------------------------------------------
 # Adapter
 # ----------------------------------------------------------------
 
@@ -296,7 +432,7 @@ class XmppAdapter(BasePlatformAdapter):
         self.host: Optional[str] = extra.get("host") or os.getenv("XMPP_HOST") or None
         self.port: int = int(extra.get("port") or os.getenv("XMPP_PORT", 5222))
         self.muc_nick: str = extra.get("muc_nick") or os.getenv("XMPP_MUC_NICK") or self._default_nick()
-        self.muc_rooms: List[_MucRoom] = _parse_muc_rooms(
+        primary_rooms: List[_MucRoom] = _parse_muc_rooms(
             str(extra.get("muc_rooms") or os.getenv("XMPP_MUC_ROOMS", "")), self.muc_nick
         )
 
@@ -318,72 +454,390 @@ class XmppAdapter(BasePlatformAdapter):
             or extra.get("omemo_storage_path")
             or os.getenv("XMPP_OMEMO_STORAGE_PATH", "")
         ) or str(Path(os.getenv("HERMES_HOME", os.path.expanduser("~/.hermes"))) / "xmpp_omemo.json")
-        self._omemo_initialized = asyncio.Event()
-        self._omemo_initialized_occurred = False
 
-        # Lazy state
-        self.client: Optional[Any] = None
-        self._process_task: Optional[asyncio.Task] = None
-        self._session_ready: Optional[asyncio.Event] = None
-        self._self_bare = self._bare(self.jid)
-        self._known_mucs = {r.room for r in self.muc_rooms}
-        # Bare JIDs we have observed sending us 1:1 ("chat") messages. Used to
-        # keep _is_muc() from misclassifying a real user as a group when the
-        # user's domain happens to match a MUC-style prefix (e.g. Snikket
-        # installs to "chat.example.com", so users are alice@chat.example.com).
-        self._known_dms: set[str] = set()
-        self._registered_plugins: set[str] = set()
+        # ------------------------------------------------------------------
+        # Accounts. Everything parsed above describes the primary account and
+        # doubles as the default for every additional one. Extra accounts come
+        # from `accounts:` in config.yaml, the XMPP_ACCOUNTS JSON env var, or
+        # numbered XMPP_JID_2 / XMPP_PASSWORD_2 env pairs. A single-JID setup
+        # ends up with exactly one account and behaves as it always did.
+        # ------------------------------------------------------------------
+        self._accounts: List[_Account] = [
+            _Account(
+                jid=self.jid,
+                password=self._password,
+                host=self.host,
+                port=self.port,
+                muc_nick=self.muc_nick,
+                muc_rooms=primary_rooms,
+                omemo_enabled=self._omemo_enabled,
+                omemo_storage_path=self._omemo_storage_path,
+                primary=True,
+            )
+        ]
+        account_dicts: List[Dict[str, Any]] = []
+        if isinstance(extra, dict):
+            account_dicts.extend(_parse_accounts_config(extra.get("accounts")))
+        account_dicts.extend(_parse_accounts_config(os.getenv("XMPP_ACCOUNTS", "")))
+        account_dicts.extend(_numbered_accounts_from_env())
+        for raw_account in account_dicts:
+            account = self._build_account(raw_account)
+            if account is not None:
+                self._accounts.append(account)
+
+        # An accounts-only configuration (no XMPP_JID at all) leaves an empty
+        # placeholder as the primary — promote the first real account instead
+        # so the adapter never tries to log in as "".
+        if not self._accounts[0].bare and len(self._accounts) > 1:
+            self._accounts.pop(0)
+            promoted = self._accounts[0]
+            promoted.primary = True
+            self.jid = promoted.jid
+            self._password = promoted.password
+            self.host = promoted.host
+            self.port = promoted.port
+            self.muc_nick = promoted.muc_nick
+            self._omemo_enabled = promoted.omemo_enabled
+            self._omemo_storage_path = promoted.omemo_storage_path
+
+        # chat_id → account JID, learned from inbound traffic so a reply leaves
+        # from the same JID the user actually talked to.
+        self._chat_routes: Dict[str, str] = {}
+        # Each MUC room is owned by the first account configured to join it:
+        # with two of our accounts in one room every message would otherwise be
+        # handled — and answered — twice.
+        self._muc_owner: Dict[str, str] = {}
+        for account in self._accounts:
+            for room in account.muc_rooms:
+                if account.bare:
+                    self._muc_owner.setdefault(room.room, account.bare)
+
+        if len(self._accounts) > 1:
+            logger.info(
+                "xmpp: %d accounts configured: %s",
+                len(self._accounts),
+                ", ".join(a.label for a in self._accounts),
+            )
 
         # Reaction state: message_id → original stanza (for lifecycle hooks)
         self._pending_reactions: Dict[str, Any] = {}
         self._reactions_enabled: bool = os.getenv("XMPP_REACTIONS", "true").lower() not in {"false", "0", "no"}
 
     # -----------------------------------------------------------------
+    # Accounts
+    # -----------------------------------------------------------------
+
+    def _build_account(self, raw: Dict[str, Any]) -> Optional[_Account]:
+        """Build one extra account from a config mapping.
+
+        Returns None (with a warning) for entries that are unusable or
+        duplicate an account we already have.
+        """
+        jid = str(raw.get("jid") or "").strip()
+        password = str(raw.get("password") or "").strip()
+        if not jid or not password:
+            logger.warning(
+                "xmpp: skipping account entry without both jid and password: %s",
+                jid or "<no jid>",
+            )
+            return None
+        bare = self._bare(jid)
+        if any(bare == existing.bare for existing in self._accounts):
+            logger.warning("xmpp: duplicate account %s ignored", bare)
+            return None
+
+        # Extra accounts default to their own localpart as MUC nick so two of
+        # our JIDs can sit in the same room without colliding on "hermes".
+        nick = str(raw.get("muc_nick") or "").strip() or bare.split("@", 1)[0] or self.muc_nick
+        muc_rooms = _parse_muc_rooms(_csv(raw.get("muc_rooms")), nick)
+
+        allowed_users: Optional[set] = None
+        if raw.get("allowed_users") not in (None, ""):
+            allowed_users = {
+                j.strip() for j in _csv(raw.get("allowed_users")).split(",") if j.strip()
+            }
+        allow_all_users: Optional[bool] = None
+        if raw.get("allow_all_users") not in (None, ""):
+            value = raw["allow_all_users"]
+            allow_all_users = value if isinstance(value, bool) else _truthy(value)
+
+        omemo_enabled = self._omemo_enabled
+        if raw.get("omemo_enabled") not in (None, ""):
+            value = raw["omemo_enabled"]
+            omemo_enabled = value if isinstance(value, bool) else _truthy(value)
+        omemo_storage_path = str(raw.get("omemo_storage_path") or "").strip() or _omemo_path_for(
+            self._omemo_storage_path, bare
+        )
+
+        try:
+            port = int(raw.get("port") or self.port)
+        except (TypeError, ValueError):
+            logger.warning("xmpp: invalid port for account %s, using 5222", bare)
+            port = 5222
+
+        return _Account(
+            jid=jid,
+            password=password,
+            host=str(raw.get("host") or "").strip() or self.host,
+            port=port,
+            muc_nick=nick,
+            muc_rooms=muc_rooms,
+            allowed_users=allowed_users,
+            allow_all_users=allow_all_users,
+            omemo_enabled=omemo_enabled,
+            omemo_storage_path=omemo_storage_path,
+        )
+
+    @property
+    def accounts(self) -> List[_Account]:
+        """Every configured account; index 0 is the primary one."""
+        return self._accounts
+
+    @property
+    def primary_account(self) -> _Account:
+        return self._accounts[0]
+
+    def _account_by_jid(self, jid: Any) -> Optional[_Account]:
+        if not jid:
+            return None
+        bare = self._bare(str(jid))
+        for account in self._accounts:
+            if account.bare == bare:
+                return account
+        return None
+
+    def _self_bares(self) -> set:
+        """Bare JIDs of every account we are logged in as.
+
+        Used by the inbound guard: with several of our own JIDs online, two
+        Hermes accounts would otherwise answer each other forever.
+        """
+        return {a.bare for a in self._accounts if a.bare}
+
+    def _our_nicks_in(self, room_bare: str) -> set:
+        """Nicknames our accounts use in a given MUC room."""
+        nicks = {
+            room.nick or account.muc_nick
+            for account in self._accounts
+            for room in account.muc_rooms
+            if room.room == room_bare
+        }
+        if not nicks:
+            nicks = {a.muc_nick for a in self._accounts if a.muc_nick}
+            nicks.add(self.muc_nick)
+        return {n for n in nicks if n}
+
+    def _allowed_users_for(self, account: _Account) -> set:
+        """Effective DM allow-list for an account (adapter-wide unless overridden)."""
+        return self.allowed_users if account.allowed_users is None else account.allowed_users
+
+    def _allow_all_for(self, account: _Account) -> bool:
+        return self.allow_all_users if account.allow_all_users is None else account.allow_all_users
+
+    # An explicit routing prefix for outbound targets: "bot2@example.org|user@example.org"
+    # sends to user@example.org from the bot2 account. Used by cron /
+    # send_message targets where no inbound message has taught us a route yet.
+    ACCOUNT_SEPARATOR = "|"
+
+    def _split_target(self, chat_id: Any) -> tuple:
+        """Split an optional ``account_jid|chat_id`` routing prefix."""
+        if isinstance(chat_id, str) and self.ACCOUNT_SEPARATOR in chat_id:
+            prefix, _, rest = chat_id.partition(self.ACCOUNT_SEPARATOR)
+            account = self._account_by_jid(prefix.strip())
+            if account is not None and rest.strip():
+                return account, rest.strip()
+        return None, chat_id
+
+    def _resolve(self, chat_id: Any, metadata: Optional[Dict[str, Any]] = None) -> tuple:
+        """Pick the account an outbound message should leave from.
+
+        Order: explicit ``account|chat`` prefix, explicit metadata, the route
+        learned when the conversation last came in, the account that owns the
+        MUC room, the only account that allow-lists this user, primary.
+        """
+        account, chat_id = self._split_target(chat_id)
+        if account is None and isinstance(metadata, dict):
+            account = self._account_by_jid(
+                metadata.get("xmpp_account") or metadata.get("account")
+            )
+        if account is None:
+            account = self._account_by_jid(self._chat_routes.get(chat_id))
+        if account is None:
+            account = self._account_by_jid(self._muc_owner.get(chat_id))
+        if account is None and len(self._accounts) > 1:
+            bare = self._bare(str(chat_id))
+            matches = [a for a in self._accounts if bare in self._allowed_users_for(a)]
+            if len(matches) == 1:
+                account = matches[0]
+        return account or self._accounts[0], chat_id
+
+    # The attributes below are single-account views onto the primary account.
+    # They keep the pre-multi-JID API (and the gateway's health checks) working
+    # unchanged; per-account code uses the _Account fields directly.
+
+    @property
+    def client(self) -> Optional[Any]:
+        return self._accounts[0].client
+
+    @client.setter
+    def client(self, value: Optional[Any]) -> None:
+        self._accounts[0].client = value
+
+    @property
+    def muc_rooms(self) -> List[_MucRoom]:
+        return self._accounts[0].muc_rooms
+
+    @muc_rooms.setter
+    def muc_rooms(self, value: List[_MucRoom]) -> None:
+        self._accounts[0].muc_rooms = value
+
+    @property
+    def _process_task(self) -> Optional[Any]:
+        return self._accounts[0].process_task
+
+    @_process_task.setter
+    def _process_task(self, value: Optional[Any]) -> None:
+        self._accounts[0].process_task = value
+
+    @property
+    def _session_ready(self) -> Optional[asyncio.Event]:
+        return self._accounts[0].session_ready
+
+    @_session_ready.setter
+    def _session_ready(self, value: Optional[asyncio.Event]) -> None:
+        self._accounts[0].session_ready = value
+
+    @property
+    def _registered_plugins(self) -> set:
+        return self._accounts[0].registered_plugins
+
+    @_registered_plugins.setter
+    def _registered_plugins(self, value: set) -> None:
+        self._accounts[0].registered_plugins = value
+
+    @property
+    def _known_mucs(self) -> set:
+        return self._accounts[0].known_mucs
+
+    @_known_mucs.setter
+    def _known_mucs(self, value: set) -> None:
+        self._accounts[0].known_mucs = value
+
+    @property
+    def _known_dms(self) -> set:
+        return self._accounts[0].known_dms
+
+    @_known_dms.setter
+    def _known_dms(self, value: set) -> None:
+        self._accounts[0].known_dms = value
+
+    @property
+    def _self_bare(self) -> str:
+        return self._accounts[0].bare
+
+    @_self_bare.setter
+    def _self_bare(self, value: str) -> None:
+        self.jid = value
+        self._accounts[0].jid = value
+
+    @property
+    def _omemo_initialized(self) -> Optional[asyncio.Event]:
+        return self._accounts[0].omemo_initialized
+
+    @property
+    def _omemo_initialized_occurred(self) -> bool:
+        return self._accounts[0].omemo_initialized_occurred
+
+    # -----------------------------------------------------------------
     # Lifecycle
     # -----------------------------------------------------------------
 
-    async def connect(self, *, is_reconnect: bool = False) -> bool:
+    async def connect(self, *, is_reconnect: bool = False, accounts: Optional[List[_Account]] = None) -> bool:
         # ``is_reconnect`` is part of the BasePlatformAdapter.connect contract:
         # the gateway's reconnect watcher (gateway/run.py) rebuilds a fresh
         # adapter after a fatal error and calls ``connect(is_reconnect=True)``.
         # The adapter MUST accept the kwarg or that recovery path raises
-        # TypeError and XMPP can never reconnect. We currently build a fresh
-        # slixmpp client every call, so the flag is accepted but not used.
+        # TypeError and XMPP can never reconnect. We currently build fresh
+        # slixmpp clients every call, so the flag is accepted but not used.
+        # ``accounts`` restricts the connect to a subset (the one-shot sender
+        # only needs the single account that owns the target chat).
         del is_reconnect
-        client = ClientXMPP(self.jid, self._password)
+        targets = list(accounts) if accounts else list(self._accounts)
+        failures: List[tuple] = []
+        connected: List[_Account] = []
+        for account in targets:
+            error = await self._connect_account(account)
+            if error is None:
+                connected.append(account)
+            else:
+                failures.append((account, error))
+
+        if not connected:
+            if failures:
+                account, (code, message, retryable) = failures[0]
+                self._set_fatal_error(
+                    code, self._account_error(account, message), retryable=retryable
+                )
+            return False
+
+        # One bad JID must not take the gateway down while other accounts are
+        # healthy — log it loudly and carry on with what did connect.
+        for account, (code, message, _retryable) in failures:
+            logger.error(
+                "xmpp: account %s failed to connect (%s: %s); continuing with %s",
+                account.label, code, message,
+                ", ".join(a.label for a in connected),
+            )
+        self._mark_connected()
+        return True
+
+    async def _connect_account(self, account: _Account) -> Optional[tuple]:
+        """Bring up one slixmpp client.
+
+        Returns None on success, or a ``(code, message, retryable)`` tuple so
+        the caller can decide whether a single failure is fatal for the
+        adapter as a whole.
+        """
+        client = ClientXMPP(account.jid, account.password)
+        account.registered_plugins = set()
         # Plugins - core
         for plugin in ("xep_0030", "xep_0045", "xep_0066", "xep_0085", "xep_0115", "xep_0199", "xep_0203", "xep_0363"):
             try:
                 client.register_plugin(plugin)
-                self._registered_plugins.add(plugin)
+                account.registered_plugins.add(plugin)
             except Exception:
-                logger.warning("xmpp: failed to register slixmpp plugin %s", plugin)
+                logger.warning(
+                    "xmpp: [%s] failed to register slixmpp plugin %s", account.label, plugin
+                )
 
         # Plugins - first-class features (XEP-0394, 0444, 0004, 0050, 0461, 0447)
         # Lazy-load: if slixmpp doesn't have them the adapter continues without them.
         for plugin in ("xep_0394", "xep_0444", "xep_0004", "xep_0050", "xep_0461", "xep_0446", "xep_0447", "xep_0308", "xep_0424"):
             try:
                 client.register_plugin(plugin)
-                self._registered_plugins.add(plugin)
-                logger.debug("xmpp: registered slixmpp plugin %s", plugin)
+                account.registered_plugins.add(plugin)
+                logger.debug("xmpp: [%s] registered slixmpp plugin %s", account.label, plugin)
             except Exception:
-                logger.warning("xmpp: slixmpp plugin %s not available", plugin)
+                logger.warning("xmpp: [%s] slixmpp plugin %s not available", account.label, plugin)
 
-        # OMEMO plugin registration
+        # OMEMO plugin registration. Storage is per account: OMEMO device keys
+        # belong to a JID, so accounts must never share one storage file.
         omemo_ok = False
-        if self._omemo_enabled and SLIXMPP_OMEMO_AVAILABLE:
+        if account.omemo_enabled and SLIXMPP_OMEMO_AVAILABLE:
             try:
                 register_plugin(_XEP_0384Impl)
                 client.register_plugin(
                     "xep_0384",
-                    {"json_file_path": self._omemo_storage_path},
+                    {"json_file_path": account.omemo_storage_path},
                 )
-                self._registered_plugins.add("xep_0384")
-                client.add_event_handler("omemo_initialized", self._on_omemo_initialized)
+                account.registered_plugins.add("xep_0384")
+                client.add_event_handler(
+                    "omemo_initialized", self._bind(self._on_omemo_initialized, account)
+                )
                 omemo_ok = True
             except Exception:
-                logger.exception("xmpp: failed to register OMEMO plugin")
-        elif self._omemo_enabled and not SLIXMPP_OMEMO_AVAILABLE:
+                logger.exception("xmpp: [%s] failed to register OMEMO plugin", account.label)
+        elif account.omemo_enabled and not SLIXMPP_OMEMO_AVAILABLE:
             logger.warning(
                 "xmpp: OMEMO enabled but slixmpp-omemo not installed. "
                 "Install with: uv pip install slixmpp-omemo omemo"
@@ -393,118 +847,167 @@ class XmppAdapter(BasePlatformAdapter):
         client.use_starttls = True  # type: ignore[attr-defined,reportAttributeAccessIssue]
         client.force_starttls = True  # type: ignore[attr-defined,reportAttributeAccessIssue]
 
-        client.add_event_handler("session_start", self._on_session_start)
+        client.add_event_handler("session_start", self._bind(self._on_session_start, account))
         # slixmpp dispatches MUC stanzas to BOTH "message" and
         # "groupchat_message", so registering _on_message for both would run it
         # twice for every group-chat message. Register "message" only — it
         # already covers private (chat/normal) and groupchat stanzas.
-        client.add_event_handler("message", self._on_message)
-        client.add_event_handler("disconnected", self._on_disconnected)
-        client.add_event_handler("failed_auth", self._on_failed_auth)
+        client.add_event_handler("message", self._bind(self._on_message, account))
+        client.add_event_handler("disconnected", self._bind(self._on_disconnected, account))
+        client.add_event_handler("failed_auth", self._bind(self._on_failed_auth, account))
 
-        self.client = client
-        self._session_ready = asyncio.Event()
-        self._omemo_initialized.clear()
-        self._omemo_initialized_occurred = False
+        account.client = client
+        account.session_ready = asyncio.Event()
+        account.omemo_initialized = asyncio.Event()
+        account.omemo_initialized_occurred = False
 
         connect_kwargs: Dict[str, Any] = {}
-        if self.host:
-            connect_kwargs["address"] = (self.host, self.port)
+        if account.host:
+            connect_kwargs["address"] = (account.host, account.port)
 
         try:
             ok = client.connect(**connect_kwargs)
         except TypeError:
             ok = client.connect()
         if ok is False:
-            self._set_fatal_error(
-                "xmpp_connect_failed", "XMPP connect() returned False", retryable=True
-            )
-            return False
+            account.client = None
+            account.connected = False
+            return ("xmpp_connect_failed", "XMPP connect() returned False", True)
 
         loop = asyncio.get_event_loop()
-        self._process_task = loop.create_task(self._run_process())
+        account.process_task = loop.create_task(self._run_process(account))
+        account.connected = True
 
         if omemo_ok:
-            logger.info("XMPP adapter: OMEMO enabled (storage: %s)", self._omemo_storage_path)
+            logger.info(
+                "XMPP adapter: [%s] OMEMO enabled (storage: %s)",
+                account.label, account.omemo_storage_path,
+            )
         else:
             logger.warning(
-                "XMPP adapter is running without OMEMO. Messages are encrypted in "
-                "transit (TLS) but visible to your XMPP server operator."
+                "XMPP adapter [%s] is running without OMEMO. Messages are encrypted in "
+                "transit (TLS) but visible to your XMPP server operator.",
+                account.label,
             )
-        self._mark_connected()
-        return True
+        return None
+
+    @staticmethod
+    def _bind(handler: Any, account: _Account) -> Any:
+        """Bind a per-account coroutine handler for slixmpp.
+
+        slixmpp inspects the handler with ``iscoroutinefunction`` to decide
+        whether to await it, so the wrapper has to be a real coroutine
+        function — a lambda returning a coroutine would silently never run.
+        """
+        async def _handler(event: Any) -> None:
+            await handler(event, account)
+
+        return _handler
+
+    def _account_error(self, account: _Account, message: str) -> str:
+        """Prefix an error with the account it came from (multi-account only)."""
+        if len(self._accounts) > 1:
+            return f"[{account.label}] {message}"
+        return message
 
     async def disconnect(self) -> None:
-        if self.client is not None:
-            try:
-                self.client.disconnect()
-            except Exception:
-                logger.exception("xmpp: error during disconnect()")
-        if self._process_task is not None:
-            self._process_task.cancel()
-            self._process_task = None
-        self.client = None
+        for account in self._accounts:
+            if account.client is not None:
+                try:
+                    account.client.disconnect()
+                except Exception:
+                    logger.exception("xmpp: [%s] error during disconnect()", account.label)
+            if account.process_task is not None:
+                account.process_task.cancel()
+                account.process_task = None
+            account.client = None
+            account.connected = False
         self._mark_disconnected()
 
-    async def _run_process(self) -> None:
-        """slixmpp's process loop."""
-        if self.client is None:
+    async def _run_process(self, account: Optional[_Account] = None) -> None:
+        """slixmpp's process loop, one task per account."""
+        account = account or self._accounts[0]
+        if account.client is None:
             return
         try:
-            await self.client.disconnected
+            await account.client.disconnected
         except asyncio.CancelledError:
             # slixmpp's event may not yield during disconnect, so force a
             # disconnect to unblock any internal awaits before the task unwinds.
-            if self.client is not None:
+            if account.client is not None:
                 try:
-                    self.client.disconnect()
+                    account.client.disconnect()
                 except Exception:
                     pass
             raise  # re-raise so the task is properly marked cancelled
         except Exception:
-            logger.exception("xmpp: process loop crashed")
+            logger.exception("xmpp: [%s] process loop crashed", account.label)
 
-    async def _on_session_start(self, _event: Any) -> None:
-        if self.client is None:
+    async def _on_session_start(self, _event: Any, account: Optional[_Account] = None) -> None:
+        account = account or self._accounts[0]
+        client = account.client
+        if client is None:
             return
-        self.client.send_presence()  # type: ignore[union-attr]
+        client.send_presence()
         try:
-            await self.client.get_roster()  # type: ignore[union-attr]
+            await client.get_roster()
         except Exception:
-            logger.exception("xmpp: get_roster failed")
-        for room in self.muc_rooms:
+            logger.exception("xmpp: [%s] get_roster failed", account.label)
+        for room in account.muc_rooms:
+            # Only the owning account joins a room; a second one of our JIDs in
+            # the same MUC would see (and answer) every message twice.
+            owner = self._muc_owner.get(room.room)
+            if owner and account.bare and owner != account.bare:
+                logger.debug(
+                    "xmpp: [%s] not joining %s (owned by %s)",
+                    account.label, room.room, owner,
+                )
+                continue
             try:
-                self.client.plugin["xep_0045"].join_muc(room.room, room.nick or self.muc_nick)  # type: ignore[union-attr]
+                client.plugin["xep_0045"].join_muc(room.room, room.nick or account.muc_nick)
             except Exception:
-                logger.exception("xmpp: failed to join MUC %s", room.room)
-        if self._session_ready is not None:
-            self._session_ready.set()
+                logger.exception("xmpp: [%s] failed to join MUC %s", account.label, room.room)
+        if account.session_ready is not None:
+            account.session_ready.set()
         # Register ad-hoc commands now that session is active
         try:
-            await self._setup_adhoc_commands()
+            await self._setup_adhoc_commands(account)
         except Exception:
             logger.debug("xmpp: ad-hoc command setup failed", exc_info=True)
 
-    async def _on_disconnected(self, _event: Any) -> None:
-        self._mark_disconnected()
+    async def _on_disconnected(self, _event: Any, account: Optional[_Account] = None) -> None:
+        account = account or self._accounts[0]
+        account.connected = False
+        # The adapter is only down once every account is down.
+        if not any(a.connected for a in self._accounts):
+            self._mark_disconnected()
 
-    async def _on_failed_auth(self, _event: Any) -> None:
+    async def _on_failed_auth(self, _event: Any, account: Optional[_Account] = None) -> None:
+        account = account or self._accounts[0]
+        account.connected = False
+        message = "XMPP authentication failed — check XMPP_JID/XMPP_PASSWORD"
+        if any(a.connected for a in self._accounts):
+            logger.error("xmpp: [%s] %s", account.label, message)
+            return
         self._set_fatal_error(
             "xmpp_auth_failed",
-            "XMPP authentication failed — check XMPP_JID/XMPP_PASSWORD",
+            self._account_error(account, message),
             retryable=False,
         )
 
-    async def _on_omemo_initialized(self, _event: Any) -> None:
-        logger.info("OMEMO: initialized")
-        self._omemo_initialized_occurred = True
-        self._omemo_initialized.set()
+    async def _on_omemo_initialized(self, _event: Any, account: Optional[_Account] = None) -> None:
+        account = account or self._accounts[0]
+        logger.info("OMEMO: initialized for %s", account.label)
+        account.omemo_initialized_occurred = True
+        if account.omemo_initialized is not None:
+            account.omemo_initialized.set()
 
     # -----------------------------------------------------------------
     # Inbound
     # -----------------------------------------------------------------
 
-    async def _on_message(self, stanza: Any) -> None:
+    async def _on_message(self, stanza: Any, account: Optional[_Account] = None) -> None:
+        account = account or self._accounts[0]
         try:
             stanza_type = stanza["type"]
             if stanza_type in ("error", "headline"):
@@ -517,7 +1020,10 @@ class XmppAdapter(BasePlatformAdapter):
             from_bare = getattr(from_jid, "bare", None) or self._bare(from_full)
             from_resource = getattr(from_jid, "resource", "") or ""
 
-            if from_bare == self._self_bare:
+            # Never answer ourselves — and with several accounts online
+            # "ourselves" means any of our JIDs, or two Hermes accounts would
+            # keep replying to each other forever.
+            if from_bare in self._self_bares():
                 return
 
             # In a MUC the stanza's `from` is room@host/nick, so the bare-JID
@@ -525,8 +1031,16 @@ class XmppAdapter(BasePlatformAdapter):
             # MUC history replay on join) carry our own nick as the resource —
             # skip them, otherwise the bot replies to itself in an endless loop.
             if stanza_type == "groupchat":
-                room_nick = self._muc_room_nick(from_bare) or self.muc_nick
-                if from_resource and from_resource == room_nick:
+                # A room is handled by exactly one account (see _muc_owner), so
+                # drop the copy delivered to any other account.
+                owner = self._muc_owner.get(from_bare)
+                if owner and account.bare and owner != account.bare:
+                    logger.debug(
+                        "xmpp: [%s] ignoring %s message owned by %s",
+                        account.label, from_bare, owner,
+                    )
+                    return
+                if from_resource and from_resource in self._our_nicks_in(from_bare):
                     return
                 # MUC history replay carries a delay stamp; ignore old messages.
                 try:
@@ -539,8 +1053,8 @@ class XmppAdapter(BasePlatformAdapter):
             stanza_to_dispatch = stanza
 
             # OMEMO decryption
-            if self.client is not None and "xep_0384" in self._registered_plugins and SLIXMPP_OMEMO_AVAILABLE:
-                client_local = self.client  # type: ignore[assignment]
+            client_local = account.client
+            if client_local is not None and "xep_0384" in account.registered_plugins and SLIXMPP_OMEMO_AVAILABLE:
                 xep_0384 = client_local["xep_0384"]
                 if xep_0384.is_encrypted(stanza):
                     try:
@@ -570,14 +1084,21 @@ class XmppAdapter(BasePlatformAdapter):
                 user_id = from_bare
                 # Remember this is a real 1:1 peer so we never reply to it as a
                 # group, regardless of the domain's prefix (see _known_dms).
-                self._known_dms.add(from_bare)
+                account.known_dms.add(from_bare)
 
-            if not self._is_authorized(chat_type=chat_type, chat_id=chat_id, user_jid=user_id):
+            if not self._is_authorized(
+                chat_type=chat_type, chat_id=chat_id, user_jid=user_id, account=account
+            ):
                 logger.debug(
-                    "xmpp: dropping unauthorized %s from %s in %s",
-                    chat_type, user_id, chat_id,
+                    "xmpp: [%s] dropping unauthorized %s from %s in %s",
+                    account.label, chat_type, user_id, chat_id,
                 )
                 return
+
+            # Remember which account owns this conversation so the reply leaves
+            # from the JID the user actually messaged.
+            if account.bare:
+                self._chat_routes[chat_id] = account.bare
 
             source = self.build_source(
                 chat_id=chat_id,
@@ -588,7 +1109,7 @@ class XmppAdapter(BasePlatformAdapter):
             # Extract reply context for XEP-0461
             reply_to_message_id = None
             reply_to_text = None
-            if self.client is not None and stanza_to_dispatch is not None:
+            if client_local is not None and stanza_to_dispatch is not None:
                 try:
                     reply_elem = stanza_to_dispatch.get("reply", None)
                     if reply_elem is not None:
@@ -628,25 +1149,36 @@ class XmppAdapter(BasePlatformAdapter):
             pass
         return None
 
-    def _muc_room_nick(self, room_bare: str) -> Optional[str]:
+    def _muc_room_nick(self, room_bare: str, account: Optional[_Account] = None) -> Optional[str]:
         """Return the nick we joined a given MUC room under.
 
         Rooms may be configured with a per-room nick (room/nick); fall back to
-        the global muc_nick when no specific match is found.
+        the account's nickname when no specific match is found.
         """
-        for room in self.muc_rooms:
-            if room.room == room_bare:
-                return room.nick or self.muc_nick
-        return self.muc_nick
+        accounts = [account] if account is not None else self._accounts
+        for candidate in accounts:
+            for room in candidate.muc_rooms:
+                if room.room == room_bare:
+                    return room.nick or candidate.muc_nick
+        return (account or self._accounts[0]).muc_nick or self.muc_nick
 
-    def _is_authorized(self, *, chat_type: str, chat_id: str, user_jid: str) -> bool:
-        if self.allow_all_users:
+    def _is_authorized(
+        self,
+        *,
+        chat_type: str,
+        chat_id: str,
+        user_jid: str,
+        account: Optional[_Account] = None,
+    ) -> bool:
+        account = account or self._accounts[0]
+        if self._allow_all_for(account):
             return True
         if chat_type == "group":
-            return chat_id in self._known_mucs
-        if not self.allowed_users:
+            return chat_id in account.known_mucs
+        allowed = self._allowed_users_for(account)
+        if not allowed:
             return False
-        return self._bare(user_jid) in self.allowed_users
+        return self._bare(user_jid) in allowed
 
     # -----------------------------------------------------------------
     # Outbound
@@ -667,18 +1199,24 @@ class XmppAdapter(BasePlatformAdapter):
         formatting: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        if self.client is None or not getattr(self, "_running", True):
+        # Route to the account that owns this conversation. A single-JID setup
+        # always resolves to the one primary account, so this is a no-op there.
+        target = chat_id
+        account, chat_id = self._resolve(chat_id, metadata)
+        client_local = account.client
+        if client_local is None or not getattr(self, "_running", True):
             return SendResult(success=False, error="xmpp not connected", retryable=True)
 
-        # Forward legacy media params to dedicated methods
+        # Forward legacy media params to dedicated methods. They get the
+        # original target so an explicit "account|chat" prefix survives.
         if voice_path:
-            return await self.send_voice(chat_id, voice_path, caption=content or None)
+            return await self.send_voice(target, voice_path, caption=content or None)
         if document_path:
-            return await self.send_document(chat_id, document_path, caption=content or None)
+            return await self.send_document(target, document_path, caption=content or None)
         if image_paths:
             last_result: SendResult | None = None
             for path in image_paths:
-                last_result = await self.send_image_file(chat_id, path, caption=content if path == image_paths[0] else None)
+                last_result = await self.send_image_file(target, path, caption=content if path == image_paths[0] else None)
                 if last_result is not None and not last_result.success:
                     return last_result
             return last_result or SendResult(success=True)
@@ -687,12 +1225,12 @@ class XmppAdapter(BasePlatformAdapter):
 
         # OMEMO encrypt when available
         if (
-            "xep_0384" in self._registered_plugins
+            "xep_0384" in account.registered_plugins
             and SLIXMPP_OMEMO_AVAILABLE
             and mtype == "chat"
         ):
             try:
-                return await self._send_encrypted(chat_id, content)
+                return await self._send_encrypted(chat_id, content, account)
             except Exception as exc:
                 logger.warning(
                     "OMEMO: encryption failed for %s (%s), sending plaintext", chat_id, exc
@@ -700,7 +1238,6 @@ class XmppAdapter(BasePlatformAdapter):
                 # fall through to plain send
 
         try:
-            client_local = self.client  # type: ignore[assignment]
             # Split overly long bodies into multiple stanzas. truncate_message
             # (inherited from BasePlatformAdapter) preserves code-fence
             # boundaries and adds "(1/N)" indicators.
@@ -710,14 +1247,14 @@ class XmppAdapter(BasePlatformAdapter):
             # XEP-0085 §5.1: a message carrying a <body> SHOULD include a chat
             # state notification. Embed <active/> on body messages when the
             # plugin is available (consistent with _send_encrypted()).
-            include_chat_state = "xep_0085" in self._registered_plugins
+            include_chat_state = "xep_0085" in account.registered_plugins
             for idx, chunk in enumerate(chunks):
                 # Only the first chunk threads as a reply (XEP-0461); the rest
                 # are plain follow-up messages. Build each stanza here WITHOUT
                 # sending so markup (XEP-0394) can be attached before it goes
                 # out; the single .send() happens at the end of the loop body.
                 reply_chunk = (
-                    idx == 0 and reply_to and "xep_0461" in self._registered_plugins
+                    idx == 0 and reply_to and "xep_0461" in account.registered_plugins
                 )
                 if reply_chunk:
                     # slixmpp 1.15 XEP-0461: make_reply(reply_to, reply_id,
@@ -740,7 +1277,7 @@ class XmppAdapter(BasePlatformAdapter):
                     except Exception:
                         pass
                 # Attach XEP-0394 markup if available (before sending).
-                if "xep_0394" in self._registered_plugins and getattr(stanza, "xml", None) is not None:
+                if "xep_0394" in account.registered_plugins and getattr(stanza, "xml", None) is not None:
                     try:
                         markup = self._build_markup(chunk)
                         if markup is not None:
@@ -818,16 +1355,17 @@ class XmppAdapter(BasePlatformAdapter):
         finalize: bool = False,
     ) -> SendResult:
         """Edit a previously sent message using XEP-0308 Last Message Correction."""
-        if self.client is None or not getattr(self, "_running", True):
+        account, chat_id = self._resolve(chat_id)
+        client_local = account.client
+        if client_local is None or not getattr(self, "_running", True):
             return SendResult(success=False, error="xmpp not connected", retryable=True)
 
-        if "xep_0308" not in self._registered_plugins:
+        if "xep_0308" not in account.registered_plugins:
             return SendResult(success=False, error="XEP-0308 not available")
 
         mtype = "groupchat" if self._is_muc(chat_id) else "chat"
 
         try:
-            client_local = self.client
             stanza = client_local["xep_0308"].build_correction(
                 id_to_replace=message_id,
                 mto=JID(chat_id),
@@ -837,7 +1375,7 @@ class XmppAdapter(BasePlatformAdapter):
 
             # OMEMO encrypt for 1:1 chats (same path as send())
             if (
-                "xep_0384" in self._registered_plugins
+                "xep_0384" in account.registered_plugins
                 and SLIXMPP_OMEMO_AVAILABLE
                 and mtype == "chat"
             ):
@@ -856,7 +1394,7 @@ class XmppAdapter(BasePlatformAdapter):
                         # copied over manually").
                         stanza["replace"]["id"] = message_id
                         # XEP-0380 EME hint for compatibility
-                        if "xep_0380" in self._registered_plugins:
+                        if "xep_0380" in account.registered_plugins:
                             try:
                                 import oldmemo
                                 ns = oldmemo.oldmemo.NAMESPACE
@@ -888,10 +1426,12 @@ class XmppAdapter(BasePlatformAdapter):
         message_id: str,
     ) -> bool:
         """Delete a previously sent message using XEP-0424 Message Retraction."""
-        if self.client is None or not getattr(self, "_running", True):
+        account, chat_id = self._resolve(chat_id)
+        client_local = account.client
+        if client_local is None or not getattr(self, "_running", True):
             return False
 
-        if "xep_0424" not in self._registered_plugins:
+        if "xep_0424" not in account.registered_plugins:
             return False
 
         mtype = "groupchat" if self._is_muc(chat_id) else "chat"
@@ -904,7 +1444,7 @@ class XmppAdapter(BasePlatformAdapter):
             return False
 
         try:
-            self.client["xep_0424"].send_retraction(
+            client_local["xep_0424"].send_retraction(
                 mto=JID(chat_id),
                 id=message_id,
                 mtype=mtype,
@@ -964,27 +1504,35 @@ class XmppAdapter(BasePlatformAdapter):
             markup.xml.append(s.xml)
         return markup if spans else None
 
-    async def _send_encrypted(self, chat_id: str, content: str) -> SendResult:
+    async def _send_encrypted(
+        self, chat_id: str, content: str, account: Optional[_Account] = None
+    ) -> SendResult:
         """Send an OMEMO-encrypted 1:1 chat message, splitting long bodies.
 
         Each chunk is encrypted and sent as its own stanza. The result of the
         last chunk is returned; the first failing chunk short-circuits.
         """
-        if self.client is None:
+        if account is None:
+            account, chat_id = self._resolve(chat_id)
+        if account.client is None:
             return SendResult(success=False, error="xmpp not connected", retryable=True)
         chunks = self._chunk_body(content)
         last_result = SendResult(success=True)
         for chunk in chunks:
-            last_result = await self._send_encrypted_one(chat_id, chunk)
+            last_result = await self._send_encrypted_one(chat_id, chunk, account)
             if not last_result.success:
                 return last_result
         return last_result
 
-    async def _send_encrypted_one(self, chat_id: str, content: str) -> SendResult:
+    async def _send_encrypted_one(
+        self, chat_id: str, content: str, account: Optional[_Account] = None
+    ) -> SendResult:
         """Encrypt and send a single OMEMO stanza (one chunk)."""
-        if self.client is None:
+        if account is None:
+            account, chat_id = self._resolve(chat_id)
+        client_local = account.client
+        if client_local is None:
             return SendResult(success=False, error="xmpp not connected", retryable=True)
-        client_local = self.client  # type: ignore[assignment]
         xep_0384 = client_local["xep_0384"]
         mtype = "chat"
         stanza = client_local.make_message(mto=chat_id, mtype=mtype)
@@ -999,7 +1547,6 @@ class XmppAdapter(BasePlatformAdapter):
 
         if message is None:
             logger.warning("OMEMO: nothing to encrypt, falling back to plaintext")
-            client_local = self.client  # type: ignore[assignment]
             stanza = client_local.send_message(mto=chat_id, mbody=content, mtype=mtype, mchat_state="active")
             msg_id = None
             try:
@@ -1012,7 +1559,7 @@ class XmppAdapter(BasePlatformAdapter):
         # Only set it when the plugin is actually registered; without it the
         # 'eme' interface doesn't exist and accessing it logs an "Unknown
         # stanza interface" warning per slixmpp.
-        if "xep_0380" in self._registered_plugins:
+        if "xep_0380" in account.registered_plugins:
             try:
                 import oldmemo
                 ns = oldmemo.oldmemo.NAMESPACE
@@ -1023,7 +1570,7 @@ class XmppAdapter(BasePlatformAdapter):
 
         # Attach XEP-0085 chat state after encryption (encrypt_message clears
         # non-OMEMO elements, so we set it on the encrypted message object).
-        if "xep_0085" in self._registered_plugins:
+        if "xep_0085" in account.registered_plugins:
             try:
                 message["chat_state"] = "active"
             except Exception:
@@ -1037,11 +1584,12 @@ class XmppAdapter(BasePlatformAdapter):
         return SendResult(success=True, message_id=msg_id, raw_response=message)
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
-        if self.client is None or "xep_0085" not in self._registered_plugins or not getattr(self, "_running", True):
+        account, chat_id = self._resolve(chat_id, metadata)
+        if account.client is None or "xep_0085" not in account.registered_plugins or not getattr(self, "_running", True):
             return
         mtype = "groupchat" if self._is_muc(chat_id) else "chat"
         try:
-            msg = self.client.make_message(mto=chat_id, mtype=mtype)
+            msg = account.client.make_message(mto=chat_id, mtype=mtype)
             msg["chat_state"] = "composing"
             msg["no-store"] = True
             msg.send()
@@ -1049,11 +1597,12 @@ class XmppAdapter(BasePlatformAdapter):
             logger.debug("xmpp: send_typing failed", exc_info=True)
 
     async def stop_typing(self, chat_id: str) -> None:
-        if self.client is None or "xep_0085" not in self._registered_plugins or not getattr(self, "_running", True):
+        account, chat_id = self._resolve(chat_id)
+        if account.client is None or "xep_0085" not in account.registered_plugins or not getattr(self, "_running", True):
             return
         mtype = "groupchat" if self._is_muc(chat_id) else "chat"
         try:
-            msg = self.client.make_message(mto=chat_id, mtype=mtype)
+            msg = account.client.make_message(mto=chat_id, mtype=mtype)
             msg["chat_state"] = "active"
             msg["no-store"] = True
             msg.send()
@@ -1089,11 +1638,14 @@ class XmppAdapter(BasePlatformAdapter):
         return await self._upload_and_send(chat_id, path, caption)
 
     async def _upload_and_send(
-        self, chat_id: str, path: str, caption: Optional[str]
+        self, chat_id: str, path: str, caption: Optional[str], account: Optional[_Account] = None
     ) -> SendResult:
-        if self.client is None or not getattr(self, "_running", True):
+        if account is None:
+            account, chat_id = self._resolve(chat_id)
+        client_local = account.client
+        if client_local is None or not getattr(self, "_running", True):
             return SendResult(success=False, error="xmpp not connected", retryable=True)
-        if "xep_0363" not in self._registered_plugins:
+        if "xep_0363" not in account.registered_plugins:
             return SendResult(
                 success=False,
                 error="xmpp HTTP File Upload (XEP-0363) not available",
@@ -1107,7 +1659,7 @@ class XmppAdapter(BasePlatformAdapter):
         if content_type:
             upload_kwargs["content_type"] = content_type
         try:
-            upload = self.client["xep_0363"].upload_file
+            upload = client_local["xep_0363"].upload_file
             try:
                 url = await upload(**upload_kwargs)
             except TypeError:
@@ -1120,7 +1672,7 @@ class XmppAdapter(BasePlatformAdapter):
         body = url if not caption else f"{caption}\n{url}"
         mtype = "groupchat" if self._is_muc(chat_id) else "chat"
         try:
-            stanza = self.client.send_message(mto=chat_id, mbody=body, mtype=mtype)
+            stanza = client_local.send_message(mto=chat_id, mbody=body, mtype=mtype)
             msg_id = None
             try:
                 msg_id = stanza["id"]
@@ -1138,8 +1690,11 @@ class XmppAdapter(BasePlatformAdapter):
         if not self._reactions_enabled:
             return False
         sender = getattr(getattr(event, "source", None), "user_id", None)
-        if sender and not self.allow_all_users and self.allowed_users:
-            if self._bare(sender) not in self.allowed_users:
+        chat_id = getattr(getattr(event, "source", None), "chat_id", "")
+        account, _chat_id = self._resolve(chat_id)
+        if sender and not self._allow_all_for(account):
+            allowed = self._allowed_users_for(account)
+            if allowed and self._bare(sender) not in allowed:
                 return False
         return True
 
@@ -1152,19 +1707,25 @@ class XmppAdapter(BasePlatformAdapter):
         XEP-0444 says message type SHOULD be 'chat' or 'groupchat'.
         Gajim enforces this strictly and rejects type='normal' reactions.
         """
-        if self.client is None or "xep_0444" not in self._registered_plugins:
+        account, chat_id = self._resolve(chat_id)
+        client_local = account.client
+        if client_local is None or "xep_0444" not in account.registered_plugins:
             return
         mtype = "groupchat" if self._is_muc(chat_id) else "chat"
-        msg = self.client.make_message(mto=chat_id, mtype=mtype)
-        self.client["xep_0444"].set_reactions(msg, target_id, reactions)
+        msg = client_local.make_message(mto=chat_id, mtype=mtype)
+        client_local["xep_0444"].set_reactions(msg, target_id, reactions)
         msg.enable("store")
         msg.send()
+
+    def _can_react(self, chat_id: str) -> bool:
+        account, _chat_id = self._resolve(chat_id)
+        return account.client is not None and "xep_0444" in account.registered_plugins
 
     async def on_processing_start(self, event: MessageEvent) -> None:
         if not self._reactions_allowed(event):
             return
         target_id = self._extract_reaction_target(event)
-        if target_id and self.client is not None and "xep_0444" in self._registered_plugins:
+        if target_id and self._can_react(event.source.chat_id):
             try:
                 self._send_reaction(event.source.chat_id, target_id, ["👀"])
                 self._pending_reactions[target_id] = event
@@ -1179,7 +1740,7 @@ class XmppAdapter(BasePlatformAdapter):
         if outcome == ProcessingOutcome.CANCELLED:
             return
         target_id = self._extract_reaction_target(event)
-        if not target_id or self.client is None or "xep_0444" not in self._registered_plugins:
+        if not target_id or not self._can_react(event.source.chat_id):
             return
         try:
             # Remove in-progress reaction
@@ -1209,10 +1770,13 @@ class XmppAdapter(BasePlatformAdapter):
         session_key: str,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        if self.client is None:
+        target = chat_id
+        account, chat_id = self._resolve(chat_id, metadata)
+        client_local = account.client
+        if client_local is None:
             return SendResult(success=False, error="xmpp not connected", retryable=True)
 
-        if not choices or "xep_0004" not in self._registered_plugins:
+        if not choices or "xep_0004" not in account.registered_plugins:
             # Fallback to text-based clarify
             from tools.clarify_gateway import mark_awaiting_text
             if choices:
@@ -1225,11 +1789,11 @@ class XmppAdapter(BasePlatformAdapter):
                 mark_awaiting_text(clarify_id)
             else:
                 text = f"❓ {question}"
-            return await self.send(chat_id=chat_id, content=text, metadata=metadata)
+            return await self.send(chat_id=target, content=text, metadata=metadata)
 
         mtype = "groupchat" if self._is_muc(chat_id) else "chat"
         try:
-            form = self.client["xep_0004"].make_form(
+            form = client_local["xep_0004"].make_form(
                 ftype="form", title=question, instructions="Select an option and submit."
             )
             form.add_field(
@@ -1249,7 +1813,7 @@ class XmppAdapter(BasePlatformAdapter):
                 options=options,
             )
 
-            msg = self.client.make_message(mto=chat_id, mtype=mtype)
+            msg = client_local.make_message(mto=chat_id, mtype=mtype)
             msg["body"] = question
             msg["form"] = form
             msg.send()
@@ -1268,26 +1832,28 @@ class XmppAdapter(BasePlatformAdapter):
     # Ad-Hoc Commands (XEP-0050)
     # -----------------------------------------------------------------
 
-    async def _setup_adhoc_commands(self) -> None:
-        if self.client is None or "xep_0050" not in self._registered_plugins:
+    async def _setup_adhoc_commands(self, account: Optional[_Account] = None) -> None:
+        account = account or self._accounts[0]
+        client_local = account.client
+        if client_local is None or "xep_0050" not in account.registered_plugins:
             logger.warning("xmpp: ad-hoc commands skipped (no xep_0050 plugin)")
             return
         try:
-            xep_0050 = self.client["xep_0050"]
+            xep_0050 = client_local["xep_0050"]
             for node, name, note in [
                 ("ping",   "Ping",   "Pong! Hermes gateway is alive."),
-                ("status", "Status", f"Hermes gateway running. JID: {self.jid}"),
+                ("status", "Status", f"Hermes gateway running. JID: {account.jid}"),
                 ("help",   "Help",   "Available: Ping, Status, Help"),
             ]:
                 xep_0050.add_command(
-                    jid=self.client.boundjid,
+                    jid=client_local.boundjid,
                     node=node,
                     name=name,
                     handler=lambda iq, session, _note=note: self._adhoc_simple_result(iq, session, _note),
                 )
-                logger.info("xmpp: registered ad-hoc command '%s' at %s", node, self.client.boundjid)
-            if "xep_0115" in self._registered_plugins:
-                self.client["xep_0115"].update_caps()
+                logger.info("xmpp: registered ad-hoc command '%s' at %s", node, client_local.boundjid)
+            if "xep_0115" in account.registered_plugins:
+                client_local["xep_0115"].update_caps()
                 logger.info("xmpp: caps updated after registering ad-hoc commands")
         except Exception:
             logger.debug("xmpp: failed to register ad-hoc commands", exc_info=True)
@@ -1312,10 +1878,13 @@ class XmppAdapter(BasePlatformAdapter):
         path: str,
         **kwargs,
     ) -> SendResult:
-        if self.client is None or not getattr(self, "_running", True):
+        target = chat_id
+        account, chat_id = self._resolve(chat_id)
+        client_local = account.client
+        if client_local is None or not getattr(self, "_running", True):
             return SendResult(success=False, error="xmpp not connected", retryable=True)
-        if "xep_0447" not in self._registered_plugins or "xep_0363" not in self._registered_plugins:
-            return await self._upload_and_send(chat_id, path, caption=None)
+        if "xep_0447" not in account.registered_plugins or "xep_0363" not in account.registered_plugins:
+            return await self._upload_and_send(target, path, caption=None)
 
         content_type, _ = mimetypes.guess_type(path)
         upload_kwargs: Dict[str, Any] = {
@@ -1325,7 +1894,7 @@ class XmppAdapter(BasePlatformAdapter):
         if content_type:
             upload_kwargs["content_type"] = content_type
         try:
-            upload = self.client["xep_0363"].upload_file
+            upload = client_local["xep_0363"].upload_file
             try:
                 url = await upload(**upload_kwargs)
             except TypeError:
@@ -1337,14 +1906,14 @@ class XmppAdapter(BasePlatformAdapter):
 
         mtype = "groupchat" if self._is_muc(chat_id) else "chat"
         try:
-            sfs = self.client["xep_0447"].get_sfs(
+            sfs = client_local["xep_0447"].get_sfs(
                 path=Path(path),
                 uris=[url],
                 media_type=content_type or "audio/ogg",
                 desc="Voice message",
                 disposition="inline",
             )
-            msg = self.client.make_message(mto=chat_id, mtype=mtype)
+            msg = client_local.make_message(mto=chat_id, mtype=mtype)
             msg["body"] = "[Voice message]"
             msg["sfs"] = sfs
             msg.send()
@@ -1364,8 +1933,12 @@ class XmppAdapter(BasePlatformAdapter):
     # -----------------------------------------------------------------
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
+        account, chat_id = self._resolve(chat_id)
         chat_type = "group" if self._is_muc(chat_id) else "dm"
-        return {"chat_id": chat_id, "type": chat_type, "name": chat_id}
+        info: Dict[str, Any] = {"chat_id": chat_id, "type": chat_type, "name": chat_id}
+        if len(self._accounts) > 1:
+            info["account"] = account.bare
+        return info
 
     # MUC-only subdomains by strong convention. "chat." is deliberately NOT
     # here: Snikket (and others) recommend installing to chat.example.com as
@@ -1374,10 +1947,12 @@ class XmppAdapter(BasePlatformAdapter):
     _MUC_DOMAIN_PREFIXES = ("conference.", "muc.", "rooms.", "groups.")
 
     def _is_muc(self, chat_id: str) -> bool:
-        # Explicit knowledge wins over any heuristic.
-        if chat_id in self._known_mucs:
+        # Explicit knowledge wins over any heuristic. Room/DM classification is
+        # a property of the JID, not of the account that talks to it, so all
+        # accounts' knowledge counts here.
+        if any(chat_id in account.known_mucs for account in self._accounts):
             return True
-        if chat_id in self._known_dms:
+        if any(chat_id in account.known_dms for account in self._accounts):
             return False
         domain = chat_id.split("@", 1)[-1]
         return any(domain.startswith(p) for p in self._MUC_DOMAIN_PREFIXES)
@@ -1404,37 +1979,44 @@ async def send_xmpp_message(
     media_files: list[str] | None = None,
     force_document: bool = False,
 ) -> Dict[str, Any]:
-    """One-shot send used by cron jobs and the send_message tool."""
+    """One-shot send used by cron jobs and the send_message tool.
+
+    With several accounts configured, only the one that owns the target chat
+    is connected — logging every JID in just to deliver one message would be
+    slow and noisy. Prefix the target with ``account_jid|`` (or set an
+    ``XMPP_HOME_CHANNEL`` in that form) to pick the sending account explicitly.
+    """
     adapter = XmppAdapter(pconfig)
     if not check_xmpp_requirements():
         return {"success": False, "error": "slixmpp not installed"}
+    account, target_chat_id = adapter._resolve(chat_id)
     try:
-        ok = await adapter.connect()
+        ok = await adapter.connect(accounts=[account])
         if not ok:
             return {"success": False, "error": adapter.fatal_error_message() or "connect failed"}
-        if adapter._session_ready is not None:
+        if account.session_ready is not None:
             try:
-                await asyncio.wait_for(adapter._session_ready.wait(), timeout=10.0)
+                await asyncio.wait_for(account.session_ready.wait(), timeout=10.0)
             except asyncio.TimeoutError:
                 logger.warning("xmpp: session_start did not fire within 10s; sending anyway")
         last_result = None
         if message:
-            last_result = await adapter.send(chat_id=chat_id, content=message)
+            last_result = await adapter.send(chat_id=target_chat_id, content=message)
             if not last_result.success:
                 return {"success": False, "error": last_result.error}
         for media_path in media_files or []:
-            last_result = await adapter.send_document(chat_id=chat_id, path=media_path)
+            last_result = await adapter.send_document(chat_id=target_chat_id, path=media_path)
             if not last_result.success:
                 return {"success": False, "error": last_result.error}
         return {
             "success": True,
             "platform": "xmpp",
-            "chat_id": chat_id,
+            "chat_id": target_chat_id,
+            "account": account.bare,
             "message_id": getattr(last_result, "message_id", None),
         }
     finally:
         await adapter.disconnect()
-
 
 # ---------------------------------------------------------------------
 # Registration helpers
@@ -1455,9 +2037,24 @@ def _csv(value: Any) -> str:
 def _env_enablement() -> Optional[dict[str, Any]]:
     jid = os.getenv("XMPP_JID", "").strip()
     password = os.getenv("XMPP_PASSWORD", "").strip()
+    # Extra accounts (XMPP_ACCOUNTS JSON, or numbered XMPP_JID_2/… pairs) can
+    # stand on their own: with no XMPP_JID at all, the first of them becomes
+    # the primary account so an accounts-only .env still enables the platform.
+    extra_accounts = _parse_accounts_config(os.getenv("XMPP_ACCOUNTS", ""))
+    extra_accounts.extend(_numbered_accounts_from_env())
+    if not (jid and password):
+        for candidate in list(extra_accounts):
+            cjid = str(candidate.get("jid") or "").strip()
+            cpassword = str(candidate.get("password") or "").strip()
+            if cjid and cpassword:
+                jid, password = cjid, cpassword
+                extra_accounts.remove(candidate)
+                break
     if not (jid and password):
         return None
     data: dict[str, Any] = {"jid": jid, "password": password}
+    if extra_accounts:
+        data["accounts"] = extra_accounts
     for env, key in (
         ("XMPP_HOST", "host"),
         ("XMPP_PORT", "port"),
@@ -1471,7 +2068,6 @@ def _env_enablement() -> Optional[dict[str, Any]]:
             data[key] = value
     return data
 
-
 def _apply_yaml_config(yaml_cfg: dict, xmpp_cfg: dict) -> Optional[dict[str, Any]]:
     raw = dict(xmpp_cfg or {})
     extra = dict(raw.get("extra") or {})
@@ -1481,6 +2077,23 @@ def _apply_yaml_config(yaml_cfg: dict, xmpp_cfg: dict) -> Optional[dict[str, Any
     ):
         if key in raw and key not in extra:
             extra[key] = raw[key]
+
+    # Additional JIDs. Keep them in `extra` for the in-process adapter and
+    # mirror them into XMPP_ACCOUNTS so out-of-process senders (cron, the
+    # send_message tool) see the same accounts.
+    accounts = _parse_accounts_config(raw.get("accounts") or extra.get("accounts"))
+    if accounts:
+        extra["accounts"] = accounts
+        if not os.getenv("XMPP_ACCOUNTS"):
+            normalised = []
+            for account in accounts:
+                entry = dict(account)
+                if "muc_rooms" in entry:
+                    entry["muc_rooms"] = _csv(entry["muc_rooms"])
+                if "allowed_users" in entry:
+                    entry["allowed_users"] = _csv(entry["allowed_users"])
+                normalised.append(entry)
+            os.environ["XMPP_ACCOUNTS"] = json.dumps(normalised)
 
     # Merge omemo sub-config if present
     omemo_extra = {}
@@ -1518,7 +2131,19 @@ def _apply_yaml_config(yaml_cfg: dict, xmpp_cfg: dict) -> Optional[dict[str, Any
 
 def validate_config(config: PlatformConfig) -> bool:
     extra = getattr(config, "extra", {}) or {}
-    return bool((extra.get("jid") or os.getenv("XMPP_JID")) and (extra.get("password") or os.getenv("XMPP_PASSWORD")))
+    if (extra.get("jid") or os.getenv("XMPP_JID")) and (
+        extra.get("password") or os.getenv("XMPP_PASSWORD")
+    ):
+        return True
+    # An accounts-only configuration (no XMPP_JID / XMPP_PASSWORD) is valid as
+    # long as at least one account carries a full credential pair.
+    accounts = _parse_accounts_config(extra.get("accounts") if isinstance(extra, dict) else None)
+    accounts.extend(_parse_accounts_config(os.getenv("XMPP_ACCOUNTS", "")))
+    accounts.extend(_numbered_accounts_from_env())
+    return any(
+        str(a.get("jid") or "").strip() and str(a.get("password") or "").strip()
+        for a in accounts
+    )
 
 
 def is_connected(config: PlatformConfig) -> bool:

@@ -299,9 +299,10 @@ async def test_setup_adhoc_commands(fake_adapter, fake_client):
     xep0050 = MagicMock()
     fake_client.plugins["xep_0050"] = xep0050
     await fake_adapter._setup_adhoc_commands()
-    xep0050.add_command.assert_called_once()
-    node = xep0050.add_command.call_args[1]["node"]
-    assert node == "hermes"
+    # One command per node (Cheogram doesn't submit form values, so the
+    # adapter exposes separate nodes instead of a single form).
+    nodes = [c[1]["node"] for c in xep0050.add_command.call_args_list]
+    assert nodes == ["ping", "status", "help"]
 
 
 # ------------------------------------------------------------------
@@ -546,6 +547,7 @@ def test_on_message_registered_only_once(fake_adapter):
     Regression for issue #6 (double handling).
     """
     import inspect
-    src = inspect.getsource(adapter.XmppAdapter.connect)
-    assert 'add_event_handler("message", self._on_message)' in src
-    assert 'add_event_handler("groupchat_message", self._on_message)' not in src
+    # Handlers are registered per account in _connect_account().
+    src = inspect.getsource(adapter.XmppAdapter._connect_account)
+    assert 'add_event_handler("message", self._bind(self._on_message, account))' in src
+    assert 'add_event_handler("groupchat_message"' not in src
