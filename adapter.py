@@ -111,6 +111,15 @@ from gateway.platforms.base import (  # pyright: ignore[reportMissingImports]
 
 logger = logging.getLogger(__name__)
 
+# Inbound voice notes: a client (Conversations/Cheogram) uploads the recording
+# via XEP-0363 and sends its URL as the message body. File extension -> MIME for
+# the audio types we hand to the gateway's STT pipeline.
+_INBOUND_AUDIO_EXT_MIME = {
+    ".oga": "audio/ogg", ".ogg": "audio/ogg", ".opus": "audio/ogg",
+    ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac",
+    ".wav": "audio/wav", ".amr": "audio/amr", ".flac": "audio/flac",
+}
+
 
 # ----------------------------------------------------------------
 # Lazy dependency helper for slixmpp
@@ -478,6 +487,11 @@ class XmppAdapter(BasePlatformAdapter):
         self.allow_all_users: bool = allow_all_raw.strip().lower() in ("1", "true", "yes")
         allowed_env = str(extra.get("allowed_users") or os.getenv("XMPP_ALLOWED_USERS", "")).strip()
         self.allowed_users = {j.strip() for j in allowed_env.split(",") if j.strip()}
+
+        # Inbound voice notes -> VOICE events (downloaded, then transcribed by the
+        # gateway STT). On by default; XMPP_INBOUND_AUDIO=false keeps them as text URLs.
+        inbound_audio_raw = str(extra.get("inbound_audio", os.getenv("XMPP_INBOUND_AUDIO", "true")))
+        self.inbound_audio: bool = inbound_audio_raw.strip().lower() not in ("0", "false", "no", "off")
 
         # OMEMO
         omemo_cfg = extra.get("omemo", {})
@@ -1040,18 +1054,74 @@ class XmppAdapter(BasePlatformAdapter):
                             reply_to_text = raw_body
                 except Exception:
                     pass
+            event_text = body
+            message_type = MessageType.TEXT
+            media_urls: List[str] = []
+            media_types: List[str] = []
+            # A voice note arrives as a bare audio URL. In 1:1 chats, download it
+            # (SSRF-checked, size-capped) and hand the gateway a VOICE event with the
+            # local file, so its STT pipeline transcribes it automatically and
+            # /voice auto-TTS can answer in audio. On any failure, fall back to
+            # the plain text URL (the previous behaviour).
+            audio = self._inbound_audio_url(body) if (self.inbound_audio and chat_type == "dm") else None
+            if audio is not None:
+                audio_url, audio_ext, audio_mime = audio
+                try:
+                    from gateway.platforms.base import cache_audio_from_url  # pyright: ignore[reportMissingImports]
+                    audio_path = await cache_audio_from_url(audio_url, ext=audio_ext)
+                    message_type = MessageType.VOICE
+                    event_text = ""
+                    media_urls = [audio_path]
+                    media_types = [audio_mime]
+                    logger.info("xmpp: inbound voice note cached as %s", Path(audio_path).name)
+                except Exception as exc:
+                    logger.warning(
+                        "xmpp: inbound audio download failed (%s: %s); delivering the URL as text",
+                        type(exc).__name__, exc,
+                    )
             event = MessageEvent(
-                text=body,
-                message_type=MessageType.TEXT,
+                text=event_text,
+                message_type=message_type,
                 source=source,
                 raw_message=stanza_to_dispatch,
                 message_id=stanza.get("id") or None,
                 reply_to_message_id=reply_to_message_id,
                 reply_to_text=reply_to_text,
+                media_urls=media_urls,
+                media_types=media_types,
             )
             await self.handle_message(event)
         except Exception:
             logger.exception("xmpp: error handling inbound stanza")
+
+    def _inbound_audio_url(self, body: str) -> Optional[tuple]:
+        """If ``body`` is just one https URL to an audio file on the user's own
+        XMPP server, return ``(url, ext, mime)``; otherwise None.
+
+        Deliberately strict: the whole body must be the URL (no spaces), the host
+        must be the configured XMPP host or the JID's domain (or a subdomain), and
+        the extension must be a known audio type. Anything else stays a text
+        message, so arbitrary links are never fetched.
+        """
+        text = (body or "").strip()
+        if not text or any(ch.isspace() for ch in text):
+            return None
+        from urllib.parse import urlparse
+        try:
+            parsed = urlparse(text)
+        except ValueError:
+            return None
+        if parsed.scheme != "https" or not parsed.hostname:
+            return None
+        host = parsed.hostname.lower()
+        own = {h.lower() for h in (self.host, self._self_bare.split("@")[-1]) if h}
+        if not any(host == o or host.endswith("." + o) for o in own):
+            return None
+        ext = os.path.splitext(parsed.path)[1].lower()
+        mime = _INBOUND_AUDIO_EXT_MIME.get(ext)
+        if not mime:
+            return None
+        return text, ext, mime
 
     def _muc_real_jid(self, stanza: Any) -> Optional[str]:
         try:
