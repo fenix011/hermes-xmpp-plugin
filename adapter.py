@@ -1723,7 +1723,7 @@ class XmppAdapter(BasePlatformAdapter):
             for node, name, note in [
                 ("ping",   "Ping",   "Pong! Hermes gateway is alive."),
                 ("status", "Status", f"Hermes gateway running. JID: {self.jid}"),
-                ("help",   "Help",   "Available: Ping, Status, Help"),
+                ("help",   "Help",   "Available: Ping, Status, Restart, Help"),
             ]:
                 xep_0050.add_command(
                     jid=self.client.boundjid,
@@ -1732,6 +1732,14 @@ class XmppAdapter(BasePlatformAdapter):
                     handler=lambda iq, session, _note=note: self._adhoc_simple_result(iq, session, _note),
                 )
                 logger.info("xmpp: registered ad-hoc command '%s' at %s", node, self.client.boundjid)
+            # Restart: single node, sync handler, restricted to XMPP_ALLOWED_USERS.
+            xep_0050.add_command(
+                jid=self.client.boundjid,
+                node="restart",
+                name="Restart",
+                handler=self._adhoc_restart,
+            )
+            logger.info("xmpp: registered ad-hoc command 'restart' at %s", self.client.boundjid)
             if "xep_0115" in self._registered_plugins:
                 self.client["xep_0115"].update_caps()
                 logger.info("xmpp: caps updated after registering ad-hoc commands")
@@ -1747,6 +1755,33 @@ class XmppAdapter(BasePlatformAdapter):
         session["next"] = None
         session["status"] = "completed"
         return session
+
+    def _adhoc_restart(self, iq: Any, session: Dict[str, Any]) -> Dict[str, Any]:
+        """Ad-hoc 'Restart': same path as the /restart slash command.
+
+        Sync on purpose (slixmpp calls handlers without await). Only JIDs
+        explicitly listed in XMPP_ALLOWED_USERS may use it; allow_all_users
+        does NOT grant it.
+        """
+        sender = str(iq["from"]) if iq else ""
+        if not sender or self._bare(sender) not in self.allowed_users:
+            logger.warning("adhoc restart: DENIED for %s", sender or "?")
+            return self._adhoc_simple_result(iq, session, "Not authorized.")
+        runner = getattr(self, "gateway_runner", None)
+        if runner is None or not hasattr(runner, "request_restart"):
+            logger.error("adhoc restart: no gateway_runner available")
+            return self._adhoc_simple_result(iq, session, "Restart unavailable: no gateway runner.")
+        try:
+            from gateway.restart import is_container_restart_context, is_gateway_supervisor_process
+            via_service = is_gateway_supervisor_process() or is_container_restart_context()
+            accepted = runner.request_restart(detached=not via_service, via_service=via_service)
+        except Exception as exc:
+            logger.exception("adhoc restart: request_restart failed")
+            return self._adhoc_simple_result(iq, session, f"Restart failed: {exc}")
+        logger.warning("adhoc restart: requested by %s (accepted=%s, via_service=%s)", sender, accepted, via_service)
+        note = ("Restarting gateway (finishing active work first)..." if accepted
+                else "A restart is already in progress.")
+        return self._adhoc_simple_result(iq, session, note)
 
     # -----------------------------------------------------------------
     # Voice messages via XEP-0447 SFS
