@@ -1539,9 +1539,16 @@ class XmppAdapter(BasePlatformAdapter):
                 retryable=False,
             )
         content_type, _ = mimetypes.guess_type(path)
+        # slixmpp's XEP-0363 upload_file() takes `filename` as the actual
+        # on-disk path it will `open(filename, 'rb')` itself when no
+        # `input_file` stream is supplied — passing only the basename in
+        # `filename` while handing the raw path *string* as `input_file`
+        # (instead of an opened binary stream) breaks at `input_file.seek()`
+        # ('str' object has no attribute 'seek'). Pass the full path as
+        # `filename` and let slixmpp open it; it derives the upload's
+        # basename via os.path.basename() internally, so this is safe.
         upload_kwargs: Dict[str, Any] = {
-            "filename": Path(path).name,
-            "input_file": path,
+            "filename": path,
         }
         if content_type:
             upload_kwargs["content_type"] = content_type
@@ -1761,9 +1768,11 @@ class XmppAdapter(BasePlatformAdapter):
             return await self._upload_and_send(chat_id, audio_path, caption=None)
 
         content_type, _ = mimetypes.guess_type(audio_path)
+        # Full path in `filename`; slixmpp opens it itself. Passing the path
+        # string as `input_file` breaks at input_file.seek() ('str' object
+        # has no attribute 'seek'). Same fix as _upload_and_send.
         upload_kwargs: Dict[str, Any] = {
-            "filename": Path(audio_path).name,
-            "input_file": audio_path,
+            "filename": audio_path,
         }
         if content_type:
             upload_kwargs["content_type"] = content_type
@@ -1788,7 +1797,11 @@ class XmppAdapter(BasePlatformAdapter):
                 disposition="inline",
             )
             msg = self.client.make_message(mto=chat_id, mtype=mtype)
-            msg["body"] = "[Voice message]"
+            # OOB (XEP-0066) is what Conversations/Cheogram need to render an
+            # attachment: <body> and <oob><url> must be byte-identical. SFS
+            # alone is not enough, so keep it as extra metadata.
+            msg["body"] = url
+            msg["oob"]["url"] = url
             msg["sfs"] = sfs
             msg.send()
 
