@@ -1792,8 +1792,7 @@ class XmppAdapter(BasePlatformAdapter):
             xep_0050 = self.client["xep_0050"]
             for node, name, note in [
                 ("ping",   "Ping",   "Pong! Hermes gateway is alive."),
-                ("status", "Status", f"Hermes gateway running. JID: {self.jid}"),
-                ("help",   "Help",   "Available: Ping, Status, Restart, Help"),
+                ("help",   "Help",   "Available: Ping, Status, Restart, Voz conversación, Voz dictado, Help"),
             ]:
                 xep_0050.add_command(
                     jid=self.client.boundjid,
@@ -1810,6 +1809,27 @@ class XmppAdapter(BasePlatformAdapter):
                 handler=self._adhoc_restart,
             )
             logger.info("xmpp: registered ad-hoc command 'restart' at %s", self.client.boundjid)
+            # Status: base info for anyone; the voice mode only for allowed users.
+            xep_0050.add_command(
+                jid=self.client.boundjid,
+                node="status",
+                name="Status",
+                handler=self._adhoc_status,
+            )
+            logger.info("xmpp: registered ad-hoc command 'status' at %s", self.client.boundjid)
+            # Voice switch: one node per mode (Cheogram does not submit form
+            # values, see adhoc-commands.md Rule 2). Same state as the /voice slash command.
+            for node, name, mode in (
+                ("voice_chat", "Voz: conversación", "voice_only"),
+                ("voice_dictation", "Voz: dictado", "off"),
+            ):
+                xep_0050.add_command(
+                    jid=self.client.boundjid,
+                    node=node,
+                    name=name,
+                    handler=lambda iq, session, _mode=mode: self._adhoc_voice(iq, session, _mode),
+                )
+                logger.info("xmpp: registered ad-hoc command '%s' at %s", node, self.client.boundjid)
             if "xep_0115" in self._registered_plugins:
                 self.client["xep_0115"].update_caps()
                 logger.info("xmpp: caps updated after registering ad-hoc commands")
@@ -1851,6 +1871,78 @@ class XmppAdapter(BasePlatformAdapter):
         logger.warning("adhoc restart: requested by %s (accepted=%s, via_service=%s)", sender, accepted, via_service)
         note = ("Restarting gateway (finishing active work first)..." if accepted
                 else "A restart is already in progress.")
+        return self._adhoc_simple_result(iq, session, note)
+
+    # Human-readable label for each gateway voice mode (as stored by /voice).
+    _VOICE_MODE_LABELS = {
+        "off": "dictado (respuestas solo en texto)",
+        "voice_only": "conversación (respondo en audio a tus audios)",
+        "all": "audio siempre (/voice tts)",
+    }
+
+    def _adhoc_voice_context(self, iq: Any) -> tuple:
+        """``(runner, source, voice_key, error)`` for the voice ad-hoc nodes.
+
+        Same authorisation as Restart: the sender's bare JID must be explicitly
+        in XMPP_ALLOWED_USERS (allow_all_users does not count). ``error`` is a
+        user-facing string when anything is missing; the first three are then None.
+        """
+        sender = str(iq["from"]) if iq else ""
+        if not sender or self._bare(sender) not in self.allowed_users:
+            logger.warning("adhoc voice: DENIED for %s", sender or "?")
+            return None, None, None, "Not authorized."
+        runner = getattr(self, "gateway_runner", None)
+        needed = ("_voice_mode", "_voice_key_for_source", "_save_voice_modes",
+                  "_set_adapter_auto_tts_enabled", "_set_adapter_auto_tts_disabled")
+        if runner is None or not all(hasattr(runner, name) for name in needed):
+            logger.error("adhoc voice: gateway runner voice API not available")
+            return None, None, None, "Voice switch unavailable: gateway runner API not found."
+        try:
+            chat_id = self._bare(sender)
+            source = self.build_source(chat_id=chat_id, chat_type="dm", user_id=chat_id, user_name=None)
+            return runner, source, runner._voice_key_for_source(source), None
+        except Exception as exc:
+            logger.exception("adhoc voice: could not resolve the voice key")
+            return None, None, None, f"Voice switch failed: {exc}"
+
+    def _adhoc_voice(self, iq: Any, session: Dict[str, Any], mode: str) -> Dict[str, Any]:
+        """Ad-hoc voice switch. ``mode`` is a gateway voice mode: ``off`` (dictado)
+        or ``voice_only`` (conversación). Mirrors the /voice slash command."""
+        runner, source, key, error = self._adhoc_voice_context(iq)
+        if error:
+            return self._adhoc_simple_result(iq, session, error)
+        try:
+            adapter = None
+            try:
+                adapter = runner._delivery_adapter_for(source)
+            except Exception:
+                adapter = None
+            adapter = adapter or self
+            runner._voice_mode[key] = mode
+            runner._save_voice_modes()
+            if mode == "off":
+                runner._set_adapter_auto_tts_disabled(adapter, source.chat_id, disabled=True)
+            else:
+                runner._set_adapter_auto_tts_enabled(adapter, source.chat_id, enabled=True)
+        except Exception as exc:
+            logger.exception("adhoc voice: failed to set mode %s", mode)
+            return self._adhoc_simple_result(iq, session, f"Voice switch failed: {exc}")
+        logger.warning("adhoc voice: mode=%s set by %s (key=%s)", mode, str(iq["from"]), key)
+        label = self._VOICE_MODE_LABELS.get(mode, mode)
+        return self._adhoc_simple_result(iq, session, f"Modo de voz: {label}.")
+
+    def _adhoc_status(self, iq: Any, session: Dict[str, Any]) -> Dict[str, Any]:
+        """Status: gateway/JID for anyone; the current voice mode only for allowed users."""
+        note = f"Hermes gateway running. JID: {self.jid}"
+        sender = str(iq["from"]) if iq else ""
+        if sender and self._bare(sender) in self.allowed_users:
+            try:
+                runner, _source, key, error = self._adhoc_voice_context(iq)
+                if not error:
+                    mode = runner._voice_mode.get(key, "off")
+                    note += f" | Voz: {self._VOICE_MODE_LABELS.get(mode, mode)}"
+            except Exception:
+                logger.debug("adhoc status: could not read the voice mode", exc_info=True)
         return self._adhoc_simple_result(iq, session, note)
 
     # -----------------------------------------------------------------
