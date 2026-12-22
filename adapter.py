@@ -1074,6 +1074,26 @@ class XmppAdapter(BasePlatformAdapter):
                     media_urls = [audio_path]
                     media_types = [audio_mime]
                     logger.info("xmpp: inbound voice note cached as %s", Path(audio_path).name)
+                    # Reply-by-voice diagnostics + self-heal: the base adapter only
+                    # synthesizes audio when chat_id is in _auto_tts_enabled_chats. Make
+                    # sure that set agrees with the persisted /voice mode, and log the
+                    # facts so a missing audio reply can be explained from the log.
+                    try:
+                        runner = getattr(self, "gateway_runner", None)
+                        vmode = None
+                        if runner is not None and hasattr(runner, "_voice_key_for_source"):
+                            vmode = runner._voice_mode.get(runner._voice_key_for_source(source))
+                        if vmode in ("voice_only", "all"):
+                            self._auto_tts_enabled_chats.add(source.chat_id)
+                            self._auto_tts_disabled_chats.discard(source.chat_id)
+                        logger.info(
+                            "xmpp: voice reply state: mode=%s chat=%s in_enabled=%s in_disabled=%s",
+                            vmode, source.chat_id,
+                            source.chat_id in self._auto_tts_enabled_chats,
+                            source.chat_id in self._auto_tts_disabled_chats,
+                        )
+                    except Exception:
+                        logger.warning("xmpp: voice reply state check failed", exc_info=True)
                 except Exception as exc:
                     logger.warning(
                         "xmpp: inbound audio download failed (%s: %s); delivering the URL as text",
