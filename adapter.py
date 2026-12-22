@@ -1114,6 +1114,24 @@ class XmppAdapter(BasePlatformAdapter):
         except Exception:
             logger.exception("xmpp: error handling inbound stanza")
 
+    def _wants_auto_tts(self, event, session_key, interrupt_event, text_content, media_files):
+        """Diagnostic wrapper: same decision as the base class, but logs each input
+        so a reply that goes out without audio can be explained from the log."""
+        result = super()._wants_auto_tts(event, session_key, interrupt_event, text_content, media_files)
+        try:
+            chat = event.source.chat_id
+            logger.info(
+                "xmpp: auto-tts decision=%s type=%s in_enabled=%s in_disabled=%s text_len=%d media_files=%r streaming_done=%s",
+                result, getattr(event.message_type, "name", event.message_type),
+                chat in self._auto_tts_enabled_chats, chat in self._auto_tts_disabled_chats,
+                len(text_content or ""), media_files,
+                self._streaming_tts_turn_completed(
+                    session_key, getattr(interrupt_event, "_hermes_run_generation", None), event=event),
+            )
+        except Exception:
+            logger.warning("xmpp: auto-tts diagnostic failed", exc_info=True)
+        return result
+
     def _inbound_audio_url(self, body: str) -> Optional[tuple]:
         """If ``body`` is just one https URL to an audio file on the user's own
         XMPP server, return ``(url, ext, mime)``; otherwise None.
