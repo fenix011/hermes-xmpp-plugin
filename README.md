@@ -232,7 +232,36 @@ Jingle RTP implementation.
 
 The adapter registers ad-hoc commands on the bot's JID. Users can discover them
 with their client's command list (e.g., `/cmd` in Conversations). Currently a
-basic command list is exposed; future releases may add Hermes-specific commands.
+basic command list is exposed plus a `Restart` node.
+
+| Node | Name | Effect | Who |
+|------|------|--------|-----|
+| `ping` | Ping | Replies "Pong! Hermes gateway is alive." | anyone who can reach the bot |
+| `status` | Status | Replies with the gateway state and bot JID | anyone who can reach the bot |
+| `help` | Help | Lists the available commands | anyone who can reach the bot |
+| `restart` | Restart | Restarts the gateway, same path as the `/restart` slash command | only JIDs listed in `XMPP_ALLOWED_USERS` |
+
+**Restart details** (`_adhoc_restart` in `adapter.py`):
+
+- Authorization is by bare JID against `XMPP_ALLOWED_USERS`. Resources are
+  ignored, so any client of an allowed user works. `XMPP_ALLOW_ALL_USERS=true`
+  does **not** grant it; any other sender gets "Not authorized." and a
+  `adhoc restart: DENIED` warning in the log.
+- It calls `gateway_runner.request_restart(...)`: active agent runs are drained
+  first, then the gateway exits (code 75) and the supervisor (systemd user unit
+  `hermes-gateway.service`) relaunches it. XMPP drops for a few seconds.
+- Replies: "Restarting gateway (finishing active work first)..." on success,
+  "A restart is already in progress." if one is pending, "Restart unavailable:
+  no gateway runner." if the adapter has no runner, "Restart failed: <error>"
+  on exception.
+- The handler is deliberately a sync `def` (slixmpp calls XEP-0050 handlers
+  without awaiting them).
+- Usage: in Conversations/Cheogram open the bot contact, then the Commands tab
+  (or `/cmd`) and pick **Restart**. Confirm in the journal with
+  `journalctl --user -u hermes-gateway | grep 'adhoc restart'`.
+- Verified working: a Restart issued from Cheogram on 2026-12-18 (20:24) was
+  logged as `adhoc restart: requested by <jid>/Cheogram... (accepted=True)`,
+  and the gateway came back with XMPP `connected`.
 
 ## Development
 

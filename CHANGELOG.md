@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Ad-hoc `Restart` command (XEP-0050)**: new `restart` node next to Ping,
+  Status and Help. Restarts the gateway via `request_restart` (drains active
+  runs first). Restricted to bare JIDs in `XMPP_ALLOWED_USERS`; not granted by
+  `XMPP_ALLOW_ALL_USERS`. `Help` text now lists it. See README, "Ad-hoc commands".
+
 ## [0.4.0] — Connection reliability, OMEMO, and security fixes
 
 ### Added
